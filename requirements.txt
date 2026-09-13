@@ -1,0 +1,28 @@
+# Install with the SAME interpreter that runs the bot:
+#     python -m pip install -U -r requirements.txt
+# This machine has two Pythons (system + .venv), each with its own yt-dlp. Upgrading one does not
+# upgrade the other, and a stale yt-dlp is the single most common cause of "YouTube blocks my bot".
+
+discord.py[voice]==2.7.1
+audioop-lts==0.2.2; python_version >= "3.13"
+aiohttp==3.13.3
+
+# NOT pinned, on purpose. YouTube breaks yt-dlp's extractor every few weeks and upstream ships the
+# fix within days; a pin here is a time bomb. The previous pin (2026.3.3) went 178 days stale, at
+# which point YouTube served only itag 18 and then answered 403 for it -- the bot looked "blocked".
+# The bot logs the age of the installed version at startup (warn_if_ytdlp_stale). Re-run the
+# install above whenever it complains.
+yt-dlp[default,deno]>=2026.8.19
+
+# Captions. youtube-transcript-api is the FALLBACK caption source (the primary path goes through
+# yt-dlp, so it inherits the cookie jar, JS runtime and client ladder). defusedxml is its hard
+# dependency for the srv1/XML format: without it every caption call raises ImportError, and
+# because that used to be logged at debug level, /sing failed silently while playback worked.
+youtube-transcript-api>=1.2.4
+defusedxml>=0.7.1
+
+# Used directly by the InnerTube fast path in _captions_json_fast.
+requests>=2.32.0
+
+# Optional. Only used to report process RSS/CPU in /stats; the code degrades gracefully without it.
+psutil>=7.0.0

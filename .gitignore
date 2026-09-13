@@ -1,0 +1,15 @@
+.env
+cookies.txt
+./data/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+*.mka
+*.part
+node_modules/
+*.zip
+deno_download.zip
