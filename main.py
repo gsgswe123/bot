@@ -9,13 +9,16 @@ from typing import Optional
 import discord
 from discord.ext import commands, tasks
 from core import (
-    get_discord_token, FFMPEG_PATH, DATA_DIR, RESUME_ENABLE, RESUME_DELAY_SEC,
+    get_discord_token, FFMPEG_PATH, FFMPEG_THREADS, FFMPEG_FILTER_THREADS,
+    _HOST_OS, _HOST_ARCH, _VISIBLE_CPUS, EFFECTIVE_CPUS,
+    DATA_DIR, RESUME_ENABLE, RESUME_DELAY_SEC,
     RESUME_MAX_AGE_SEC, RESUME_MIN_POSITION, PLAYER_SUPERVISOR_INTERVAL,
     log, state_store, track_cache_store, resume_store, metrics,
     MusicState, MusicManager, GuildSettings, PlayerLoopState, Track,
     validate_audio_pipeline, ffmpeg_http_reconnect_flags, ensure_youtube_stack,
     spawn_bg, PersistentMusicView, intents, tr, fmt_duration,
     PLAYER_STALL_SECONDS, PLAYER_WATCHDOG_TICK,
+    YTDLP_WORKERS, YTDLP_CONCURRENCY,
 )
 
 class UltimateMusicBot(commands.Bot):
@@ -325,6 +328,13 @@ def main() -> None:
     ff = FFMPEG_PATH
     if shutil.which(ff) is None and not (os.path.isabs(ff) and os.path.exists(ff)):
         raise RuntimeError(f"FFmpeg not found (FFMPEG_PATH={ff!r}).")
+    # Log OS detection and CPU config
+    log.info(
+        "Host: OS=%s arch=%s | CPUs: visible=%d, effective=%d (cgroup-aware) | "
+        "FFmpeg threads=%d filter_threads=%d | yt-dlp workers=%d concurrency=%d",
+        _HOST_OS, _HOST_ARCH, _VISIBLE_CPUS, EFFECTIVE_CPUS,
+        FFMPEG_THREADS, FFMPEG_FILTER_THREADS, YTDLP_WORKERS, YTDLP_CONCURRENCY,
+    )
     try:
         import nacl  # noqa: F401
     except Exception:

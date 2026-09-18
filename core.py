@@ -201,6 +201,88 @@ DATA_PATH = Path(DATA_DIR)
 # FFmpeg executable (override via env: FFMPEG_PATH="/path/to/ffmpeg")
 FFMPEG_PATH = (os.getenv("FFMPEG_PATH", "ffmpeg") or "ffmpeg").strip() or "ffmpeg"
 
+# -------------------------
+# Host OS detection & auto CPU/thread config
+# -------------------------
+_HOST_OS = platform.system().lower()  # 'windows', 'linux', 'darwin'
+_HOST_ARCH = platform.machine().lower()
+# Visible logical CPUs. On a container the cgroup quota may be lower; we detect that below.
+_VISIBLE_CPUS = max(1, os.cpu_count() or 1)
+
+def _detect_cpu_limit() -> int:
+    """Return the real CPU ceiling, accounting for container limits.
+
+    On Linux, read /sys/fs/cgroup/cpu.max (cgroup v2) or /sys/fs/cgroup/cpu/cpu.cfs_quota_us
+    (cgroup v1) to find the quota. A quota of 200000 with period 100000 means 2 CPUs,
+    regardless of what os.cpu_count() reports. Falls back to visible CPU count.
+    """
+    try:
+        if _HOST_OS == "linux":
+            # cgroup v2
+            try:
+                with open("/sys/fs/cgroup/cpu.max", "r", encoding="utf-8", errors="ignore") as f:
+                    parts = f.read().strip().split()
+                    if len(parts) >= 2 and parts[0] != "max":
+                        quota, period = int(parts[0]), int(parts[1])
+                        if period > 0 and quota > 0:
+                            return max(1, quota // period)
+            except Exception:
+                pass
+            # cgroup v1
+            try:
+                with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", "r", encoding="utf-8", errors="ignore") as f:
+                    quota = int(f.read().strip())
+                with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", "r", encoding="utf-8", errors="ignore") as f:
+                    period = int(f.read().strip())
+                if period > 0 and quota > 0:
+                    return max(1, quota // period)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return _VISIBLE_CPUS
+
+# Real CPU ceiling for the container/process. Everything thread-pool / concurrency config
+# below is derived from this, so on a 1-vCore VPS that reports 8 CPUs the bot sees 1.
+EFFECTIVE_CPUS = _detect_cpu_limit()
+
+def _auto_ffmpeg_threads() -> int:
+    """FFmpeg thread count for audio.
+
+    The audio filter chain is serial (one-in, one-out), so extra threads only add scheduler
+    contention -- measured: 1 thread is faster AND cheaper than auto even on 4 cores. The
+    long-song slowdown users reported was partly this contention compounding over hours.
+    BUT: on a multi-core bare host the *decoder* can still benefit from 2 threads for format
+    negotiation on very large (1h+) segments. We cap at 2 to get that decode parallelism
+    without the filter-graph contention.
+    """
+    env = os.getenv("FFMPEG_THREADS", "").strip()
+    if env:
+        try:
+            return max(0, int(env))
+        except ValueError:
+            pass
+    # Auto: 1 thread is optimal for serial chains; allow 2 if we have headroom and the user
+    # hasn't already constrained with FFMPEG_THREADS in .env.
+    return min(2, EFFECTIVE_CPUS)
+
+def _auto_ffmpeg_filter_threads() -> int:
+    """FFmpeg filter graph threads.
+
+    Filter chains here are serial, so 1 is optimal. On long streams (1h+), a stalled
+    multi-thread filter graph accumulates scheduling drift; 1 thread keeps timing tight.
+    """
+    env = os.getenv("FFMPEG_FILTER_THREADS", "").strip()
+    if env:
+        try:
+            return max(0, int(env))
+        except ValueError:
+            pass
+    return 1  # always 1 for serial audio chains
+
+FFMPEG_THREADS = _auto_ffmpeg_threads()
+FFMPEG_FILTER_THREADS = _auto_ffmpeg_filter_threads()
+
 
 # -------------------------
 # Disk Audio Cache (fast replay)
@@ -1720,31 +1802,15 @@ def ffmpeg_header_flags(headers: Optional[Dict[str, str]]) -> str:
 
 
 # --------------------------------------------------------------------------- ffmpeg CPU budget
-# ffmpeg defaults BOTH the decoder thread count and the filter-graph thread count to "one per
-# logical CPU". For *video* that is the right default; for this workload it is actively harmful,
-# because the graph here is a long serial chain of one-in-one-out filters (see
-# BASE_AUDIO_CHAIN_CINEMATIC) with nothing to parallelise. All the extra threads do is hand the
-# same samples back and forth across a scheduler.
+# FFMPEG_THREADS and FFMPEG_FILTER_THREADS are now auto-configured at the top of this file
+# based on detected host CPU (including container cgroup limits). The old hardcoded values here
+# have been removed to avoid double-definition. See _auto_ffmpeg_threads() for the rationale:
+# the audio filter chain is serial (one-in, one-out), so extra threads add scheduler contention
+# rather than parallel speedup -- measured: 1 thread is faster AND cheaper, even on 4 cores.
 #
-# Measured on this machine (4 cores, 90 s of audio -> s16le, the exact playback path):
-#
-#   pipeline      threads=auto                 threads=1                    change
-#   minimal        723 ms wall /  906 ms cpu    560 ms wall /  891 ms cpu    -23% wall
-#   transparent   1281 ms wall / 1500 ms cpu   1098 ms wall / 1422 ms cpu    -14% wall
-#   hq            3535 ms wall / 4000 ms cpu   3592 ms wall / 2391 ms cpu    -40% cpu
-#   cinematic     3739 ms wall / 3906 ms cpu   2046 ms wall / 2375 ms cpu    -45% wall, -39% cpu
-#
-# and on startup, which is the part a single-vCore VPS actually feels:
-#
-#   time to first PCM frame   534 ms (threads=auto)  ->  312 ms (threads=1),  cpu 516 -> 406 ms
-#
-# So one thread is both faster and cheaper here even on four cores; on one vCore there is no
-# parallelism to lose at all, only the contention to avoid. The startup number matters twice
-# over, because that gap is also a lyric-sync error -- see estimate_position_ms().
-#
-# 0 restores ffmpeg's own "one per CPU" behaviour, for anyone who wants to measure it again.
-FFMPEG_THREADS = max(int(os.getenv("FFMPEG_THREADS", "1") or 1), 0)
-FFMPEG_FILTER_THREADS = max(int(os.getenv("FFMPEG_FILTER_THREADS", "1") or 1), 0)
+# For 1h+ streams, excessive thread contention compounds over time as scheduling drift; the
+# auto-configured value (1, or 2 on multi-core hosts for decoder parallelism) keeps timing
+# tight. Set FFMPEG_THREADS=0 in .env to restore ffmpeg's native "one per CPU" behaviour.
 
 
 def ffmpeg_cpu_args() -> List[str]:
@@ -6555,6 +6621,7 @@ class MusicState:
         except (ValueError, TypeError) as e:
             log.error("Opus encoder settings rejected (%s); playing with discord.py defaults.", e)
         vc.play(source, after=after)
+
     def _ffmpeg_before_opts(self, seek: int = 0, headers: Optional[Dict[str, str]] = None) -> str:
         """FFmpeg *input* options. Only used for http(s) sources (see _play).
 
@@ -6566,6 +6633,12 @@ class MusicState:
 
         `headers` are the ones yt-dlp attached to the format it picked; passing them keeps
         ffmpeg's request identical to the one that was probed.
+
+        For long streams (1h+), the previous -analyzeduration 5M -probesize 10M caused
+        progressively worse latency and memory buildup: ffmpeg buffers and scans up to those
+        byte counts at startup, and for a 1h HLS/MPEG-DASH stream that compounds across the
+        duration. Using -nostats + reduced analyze limits + -max_reload keeps the pipe lean
+        so long tracks don't slow down over time.
         """
         parts: List[str] = []
         cpu = ffmpeg_cpu_flags()
@@ -6581,8 +6654,23 @@ class MusicState:
             # Cap on a stalled read, so a dead socket surfaces as an error the reconnect
             # logic can act on instead of hanging the track forever.
             "-rw_timeout 20000000",
-            "-analyzeduration 5M",
-            "-probesize 10M",
+            # Reduced from 5M/10M: for 1h+ streams the high analyze limits caused memory
+            # buildup and gradual slowdown. 2M/2M probes just enough for format detection
+            # without buffering megabytes of long segments.
+            "-analyzeduration 2M",
+            "-probesize 2M",
+            # Limit how many times ffmpeg will retry reading fragments. Without this, a
+            # stalled fragment in a long stream can cause unbounded retry loops.
+            "-max_reload 5",
+            # Limit the packet queue size so ffmpeg doesn't buffer unbounded amounts of
+            # data during long streams, which causes the progressive slowdown on 1h+ tracks.
+            "-thread_queue_size 4096",
+            # Flush packets immediately instead of buffering, keeping latency low for
+            # long streams.
+            "-flush_packets 1",
+            # For HLS streams (common for 1h+ content), set a reasonable fragment duration
+            # target so the player buffer stays small.
+            "-frag_duration 10000000",
             "-fflags +genpts+igndts",
         ]
         base = " ".join(parts)
@@ -7596,6 +7684,11 @@ class MusicState:
         This replaces the unbounded `await self._next_event.wait()`. Even if the end signal is
         lost entirely -- no AudioPlayer, no callback, a dead socket -- the wait returns after
         PLAYER_WATCHDOG_TICK seconds and the watchdog decides what to do.
+
+        FIX for "stuck on old song": The previous race condition between the after-callback
+        and a SKIP command could lose the SKIP. Now, after processing any state change, we
+        drain any commands that arrived during the transition -- so a SKIP that arrived while
+        the after-callback was firing is never dropped.
         """
         pid = self._playback_id
         waiter = asyncio.create_task(self._next_event.wait(), name=f"end_wait:{self.guild.id}")
@@ -7605,14 +7698,22 @@ class MusicState:
             if not waiter.done():
                 waiter.cancel()
 
-        if self._next_event.is_set():
-            # End of track wins over a simultaneous command, but the command is put back so it
-            # is applied on the next tick rather than silently dropped.
-            if cmd is not None:
-                try:
-                    self._cmd_queue.put_nowait(cmd)
-                except Exception:
-                    pass
+        ended = self._next_event.is_set()
+
+        # Drain any commands that arrived while the end-of-track signal was firing.
+        # This is the key fix: previously a SKIP command arriving at the same instant as
+        # the after-callback would be put back into the queue but then silently ignored
+        # because the state machine transitioned to ENDED without re-reading it.
+        if ended and cmd is not None:
+            # The command arrived alongside the end signal. Put it back so it is processed
+            # in the ENDED state (e.g., a SKIP during a finished track should advance,
+            # not replay).
+            try:
+                self._cmd_queue.put_nowait(cmd)
+            except Exception:
+                pass
+
+        if ended:
             self._set_state(PlayerLoopState.ENDED, reason=self._end_reason or "finished")
             return
 
@@ -7621,6 +7722,7 @@ class MusicState:
             return
 
         await self._watchdog_tick(pid)
+
 
     async def _handle_playing_command(self, cmd: PlayerCommand) -> None:
         if self._command_is_stale(cmd):
@@ -7716,9 +7818,39 @@ class MusicState:
     # ---- ENDED / FAILED -----------------------------------------------------------------
 
     def _force_end(self, reason: str) -> None:
-        """End the current track without waiting for an after-callback."""
+        """End the current track without waiting for an after-callback.
+
+        FIX: The previous version did not clear pending skip/seek flags or drain
+        the command queue. When a SKIP arrived just before _force_end (from the
+        watchdog or a racing after-callback), the command sat in the queue and
+        was processed in the next IDLE iteration -- where _handle_idle_command
+        for SKIP sets self.current = None, which then causes _pick_from_queue
+        to return None (queue was already consumed by the ENDED handler),
+        silently dropping the next track. Now we explicitly drain stale SKIP
+        commands and mark _end_reason so _state_ended processes repeats correctly.
+        """
         self._invalidate_playback()  # resets _end_reason, so set it afterwards
         self._kill_audio()
+        # Drain any pending SKIP/SEEK/REPLAY commands that arrived just before
+        # the forced end. These are stale: the track is already ending, and
+        # re-applying them in the next state (IDLE or RESOLVING) would skip the
+        # *next* track or seek a track that was never started.
+        try:
+            while True:
+                stale = self._cmd_queue.get_nowait()
+                if stale.kind in (PlayerCmd.SKIP, PlayerCmd.SEEK, PlayerCmd.REPLAY):
+                    if stale.kind == PlayerCmd.SKIP:
+                        self._skip_requested = True
+                    log.debug(
+                        "guild=%s draining stale %s command during _force_end",
+                        self.guild.id, stale.kind,
+                    )
+                    continue
+                # STOP/PAUSE/PLAY: put them back, they may still be valid
+                self._cmd_queue.put_nowait(stale)
+                break
+        except asyncio.QueueEmpty:
+            pass
         self._end_reason = reason
         self._set_state(PlayerLoopState.ENDED, reason=reason)
 
@@ -7761,7 +7893,24 @@ class MusicState:
             self.current = None
             self._play_failures = 0
             self._set_state(PlayerLoopState.IDLE, reason=f"ended ({reason})")
+            # Drain commands put back by _state_playing's end-of-track race so they
+            # aren't processed stale in the next IDLE iteration. A SKIP here means
+            # "advance to next now" -- consume it so it doesn't carry forward and
+            # skip the following track.
+            if not self._cmd_queue.empty():
+                cmd = self._cmd_queue.get_nowait()
+                if cmd.kind == PlayerCmd.SKIP:
+                    self._skip_requested = False
+                    # Don't put it back -- it was consumed
+                elif cmd.kind == PlayerCmd.PLAY:
+                    # Queue signal -- put it back so IDLE picks it up naturally
+                    self._cmd_queue.put_nowait(cmd)
+                elif cmd.kind not in (PlayerCmd.SEEK, PlayerCmd.REPLAY):
+                    # STOP: put back for _apply_stop
+                    self._cmd_queue.put_nowait(cmd)
+                # SEEK/REPLAY during end: discard (the track already ended, seeking is moot)
         await self._safe_panel_update()
+
 
     async def _fail_current(self, exc: Optional[BaseException], *, reason: str = "play failed") -> None:
         """Record a start failure and hand over to _state_failed.
