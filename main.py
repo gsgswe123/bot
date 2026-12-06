@@ -4,6 +4,7 @@ Auto-loads every *_cog.py in the same directory.
 """
 from __future__ import annotations
 import os, sys, time, asyncio, signal, atexit, logging, shutil
+from importlib.metadata import version
 from pathlib import Path
 from typing import Optional
 import discord
@@ -360,6 +361,7 @@ def main() -> None:
         ensure_youtube_stack()
     except Exception as e:
         log.warning("YouTube stack preflight failed: %s", e)
+    log.info("Discord voice libraries: discord.py=%s, davey=%s", discord.__version__, version("davey"))
     bot.run(token, log_handler=None)
 
 

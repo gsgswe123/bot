@@ -77,7 +77,7 @@ async def test_play_autocomplete_returns_youtube_video_links(monkeypatch, tmp_pa
         interaction, "query", SimpleNamespace(query="sóng gió")
     )
 
-    search.assert_awaited_once_with("sóng gió", limit=handlers.PLAY_AC_SEARCH_LIMIT, engine="yt")
+    search.assert_awaited_once_with("sóng gió", limit=handlers.PLAY_AC_SEARCH_LIMIT, engine="yt", quick=True)
     await handlers.play_autocomplete(interaction, "sóng gió")
     assert search.await_count == 2
     choices = response.autocomplete.await_args.args[0]
@@ -113,3 +113,50 @@ async def test_play_autocomplete_cleans_label_and_ignores_cached_video(monkeypat
     assert search.await_args.args == ("sóng gió",)
     cache.assert_not_called()
     assert choices == []
+
+
+@pytest.mark.asyncio
+async def test_search_shows_live_youtube_picker_without_autocomplete(monkeypatch, tmp_path):
+    monkeypatch.setenv("MUSICBOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("YTDLP_COOKIES_FILE", "")
+    import command_handlers as handlers
+
+    search = AsyncMock(return_value=[
+        {"id": "j8U06veqxdU", "title": "Sóng Gió", "url": "https://youtu.be/j8U06veqxdU"},
+    ])
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", search)
+    interaction = SimpleNamespace(
+        guild=SimpleNamespace(id=789), user=SimpleNamespace(id=456),
+        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+    await handlers.search.callback(interaction, "sóng gió")
+
+    interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+    search.assert_awaited_once_with("sóng gió", limit=20, engine="yt")
+    view = interaction.followup.send.await_args.kwargs["view"]
+    assert [track.webpage_url for track in view.picks] == ["https://youtu.be/j8U06veqxdU"]
+
+
+@pytest.mark.asyncio
+async def test_quick_youtube_search_skips_extra_webpage_request(monkeypatch):
+    import core
+
+    extract = Mock(return_value={"entries": []})
+    ydl = Mock()
+    ydl.__enter__ = Mock(return_value=SimpleNamespace(extract_info=extract))
+    ydl.__exit__ = Mock()
+    factory = Mock(return_value=ydl)
+
+    async def run_search(fn):
+        return fn()
+
+    monkeypatch.setattr(core, "_run_ytdlp_search", run_search)
+    monkeypatch.setattr(core, "ytdlp_options", lambda **_: ({}, lambda: None))
+    monkeypatch.setattr(core.yt_dlp, "YoutubeDL", factory)
+    await core.ytdlp_search_flat("sóng gió", engine="yt", quick=True)
+
+    opts = factory.call_args.args[0]
+    assert opts["extractor_args"]["youtubetab"]["skip"] == ["webpage"]
+    assert opts["retries"] == opts["extractor_retries"] == 0
+    extract.assert_called_once_with("ytsearch10:sóng gió", download=False)
