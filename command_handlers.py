@@ -1181,12 +1181,16 @@ async def play_autocomplete(
     gid = int(interaction.guild_id or 0)
     state_key = (uid, gid)
 
-    # Nếu quá ngắn thì chỉ trả fallback để Discord không báo "không có lựa chọn"
-    if len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
+    # Leave time for Discord's response request even if search consumes its full budget.
+    age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
+    budget = min(AUTOCOMPLETE_TIMEOUT, 2.5 - max(0.0, age))
+    if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         qv = cur[:100]
         return [app_commands.Choice(name=f"🔎 yt-dlp: {cur}"[:100], value=qv)]
 
     norm_q = _norm_text(cur)
+
+    deadline = asyncio.get_running_loop().time() + budget
 
     # Bắt đầu lấy gợi ý từ khoá song song (rẻ, ~200ms) để luôn có thứ hiển thị nếu yt-dlp trễ.
     suggest_task = asyncio.create_task(_yt_suggest(cur))
@@ -1233,7 +1237,7 @@ async def play_autocomplete(
     # --- YT-DLP SEARCH (NO LOCAL CACHE) ---
     tracks: List[Track] = []
     try:
-        entries = await asyncio.wait_for(asyncio.shield(task), timeout=AUTOCOMPLETE_TIMEOUT)
+        entries = await asyncio.wait_for(asyncio.shield(task), timeout=budget)
         seen_url: set[str] = set()
         for e in (entries or [])[:25]:
             try:
@@ -1324,7 +1328,8 @@ async def play_autocomplete(
             out.append(app_commands.Choice(name=f"🔎 {cur}"[:100], value=qv))
             seen.add(qv)
         try:
-            sugs = await asyncio.wait_for(asyncio.shield(suggest_task), timeout=0.6)
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            sugs = await asyncio.wait_for(suggest_task, timeout=min(0.6, remaining))
         except Exception:
             sugs = []
         for sug in sugs:

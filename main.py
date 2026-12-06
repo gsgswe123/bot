@@ -21,9 +21,19 @@ from core import (
     YTDLP_WORKERS, YTDLP_CONCURRENCY,
 )
 
+class MusicCommandTree(discord.app_commands.CommandTree):
+    async def on_error(self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError, /) -> None:
+        cause = getattr(error, "original", error)
+        if isinstance(cause, discord.HTTPException) and cause.code in (10062, 40060):
+            log.debug("Discord interaction %s expired or was already acknowledged (code=%s)",
+                      interaction.id, cause.code)
+            return
+        await super().on_error(interaction, error)
+
+
 class UltimateMusicBot(commands.Bot):
     def __init__(self):
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix=[], intents=intents, tree_cls=MusicCommandTree)
         self.music = MusicManager(self)
         self.start_time = time.time()
         self._resume_restored: bool = False
@@ -327,7 +337,9 @@ def main() -> None:
         raise RuntimeError("Missing DISCORD_TOKEN env var.")
     ff = FFMPEG_PATH
     if shutil.which(ff) is None and not (os.path.isabs(ff) and os.path.exists(ff)):
-        raise RuntimeError(f"FFmpeg not found (FFMPEG_PATH={ff!r}).")
+        raise RuntimeError(
+            f"FFmpeg not found (FFMPEG_PATH={ff!r}). Install FFmpeg or set FFMPEG_PATH in .env."
+        )
     # Log OS detection and CPU config
     log.info(
         "Host: OS=%s arch=%s | CPUs: visible=%d, effective=%d (cgroup-aware) | "
@@ -348,7 +360,7 @@ def main() -> None:
         ensure_youtube_stack()
     except Exception as e:
         log.warning("YouTube stack preflight failed: %s", e)
-    bot.run(token)
+    bot.run(token, log_handler=None)
 
 
 if __name__ == "__main__":

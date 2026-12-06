@@ -775,7 +775,7 @@ try:
         _startup_cookie_jar = _seed_runtime_cookiejar()
     if _startup_cookie_jar and not _cookie_src:
         log.info("YouTube cookie export missing; using backup: %s", COOKIE_BACKUP_FILE)
-    if not _startup_cookie_jar:
+    if not _startup_cookie_jar and (YTDLP_COOKIES_FILE or "").strip():
         # Name every path that was tried. "I uploaded cookies.txt and it still says not
         # found" is almost always a path mismatch -- the panel's working directory is not
         # the script directory -- and without this line there is nothing to compare against.
@@ -785,10 +785,9 @@ try:
         except Exception:
             pass
         _tried.append(os.path.join(DATA_DIR, os.path.basename(YTDLP_COOKIES_FILE or "cookies.txt")))
-        log.warning(
-            "YouTube cookies not found; extraction will be anonymous (this is what YouTube "
-            "blocks on a datacenter IP). Looked for: %s | cwd=%s. Put cookies.txt at one of "
-            "those paths, or set YTDLP_COOKIES_FILE to an absolute path.",
+        log.info(
+            "No usable YouTube cookie file; public videos will be tried anonymously. "
+            "Looked for: %s | cwd=%s. Set YTDLP_COOKIES_FILE if you use an export.",
             " ; ".join(_tried), os.getcwd(),
         )
 except Exception:
