@@ -208,26 +208,6 @@ if errorlevel 1 (
     echo [*] JS runtime: deno found.
 )
 
-REM ----------------------------------------------------------------- ffmpeg
-REM The bot's main() raises before login if ffmpeg cannot be resolved, so this
-REM is the single most common first-run blocker. WARN rather than fail: the
-REM user may have pointed FFMPEG_PATH at an absolute path we cannot see here.
-where ffmpeg >nul 2>&1
-if errorlevel 1 (
-    echo.
-    echo [WARN] ffmpeg was not found on PATH.
-    echo        The bot REFUSES to start without it -- no audio decoding otherwise.
-    echo        Install one of:
-    echo            winget install --id Gyan.FFmpeg -e
-    echo            choco install ffmpeg-full
-    echo        Or set an absolute path in .env:
-    echo            FFMPEG_PATH=C:\ffmpeg\bin\ffmpeg.exe
-    echo        Ignore this if FFMPEG_PATH in .env already points at a real binary.
-    echo.
-) else (
-    echo [*] ffmpeg found.
-)
-
 REM ------------------------------------------------------------------ launch
 echo.
 echo [*] Starting bot. Press Ctrl+C to stop.
