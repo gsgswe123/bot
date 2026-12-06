@@ -36,6 +36,7 @@ from typing import Deque, Dict, Optional, List, Tuple, Any
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
+from discord.voice_state import VoiceConnectionState
 
 import aiohttp
 from urllib.parse import parse_qs, quote, urlsplit
@@ -2121,6 +2122,8 @@ TRANSLATIONS = {
         "filter_group_none": "Tắt filter trong nhóm này",
         # Player errors / recovery
         "voice_connect_timeout": "❌ Kết nối kênh thoại Discord hết thời gian chờ. Vui lòng thử lại sau.",
+        "voice_output_muted": "🔇 Bot đang bị mute hoặc đang ở hàng khán giả của kênh sân khấu.",
+        "voice_output_no_speak": "🔇 Bot thiếu quyền **Nói** trong kênh thoại.",
         "player_err_voice": "❌ Bot bị **mất kết nối voice**. Hãy vào lại kênh thoại rồi dùng `/play` để tiếp tục.",
         "player_err_generic": "⚠️ Không phát được bài này (`{err}`). Đang chuyển sang bài tiếp theo.",
         "player_err_timeout": "⏱️ Tải bài quá lâu nên đã bỏ qua. Có thể YouTube đang giới hạn tốc độ, thử lại sau ít phút.",
@@ -2185,6 +2188,8 @@ TRANSLATIONS = {
         "filter_group_none": "Turn off filters in this group",
         # Player errors / recovery
         "voice_connect_timeout": "❌ The Discord voice connection timed out. Please try again later.",
+        "voice_output_muted": "🔇 The bot is muted or in the Stage audience.",
+        "voice_output_no_speak": "🔇 The bot lacks **Speak** permission in the voice channel.",
         "player_err_voice": "❌ The bot **lost its voice connection**. Rejoin the voice channel, then use `/play` to continue.",
         "player_err_generic": "⚠️ Could not play this track (`{err}`). Moving on to the next one.",
         "player_err_timeout": "⏱️ Loading this track took too long, so it was skipped. YouTube may be rate-limiting; try again in a few minutes.",
@@ -5669,6 +5674,48 @@ def spawn_bg(coro: Any, *, name: str) -> Optional["asyncio.Task"]:
     return task
 
 
+class MusicVoiceConnection(VoiceConnectionState):
+    """Observe UDP sends before discord.py catches socket errors."""
+
+    def __init__(self, voice_client: discord.VoiceClient) -> None:
+        super().__init__(voice_client)
+        self.packets_sent = 0
+        self.send_failure_since: Optional[float] = None
+        self.last_send_error: Optional[OSError] = None
+
+    def send_packet(self, packet: bytes) -> None:
+        try:
+            super().send_packet(packet)
+        except OSError as exc:
+            if self.send_failure_since is None:
+                self.send_failure_since = time.monotonic()
+            self.last_send_error = exc
+            raise
+        self.packets_sent += 1
+        self.send_failure_since = None
+        self.last_send_error = None
+
+
+class MusicVoiceClient(discord.VoiceClient):
+    audio_packets_sent = 0
+
+    def create_connection_state(self) -> MusicVoiceConnection:
+        return MusicVoiceConnection(self)
+
+    def send_audio_packet(self, data: bytes, *, encode: bool = True) -> None:
+        connection = self._connection
+        before = connection.packets_sent
+        super().send_audio_packet(data, encode=encode)
+        # This player provides PCM. Discord also sends its own Opus silence frames,
+        # which must not count as proof that the song started.
+        if encode and connection.packets_sent != before:
+            self.audio_packets_sent += 1
+
+
+class VoiceOutputBlocked(RuntimeError):
+    """Playback requires a channel permission or voice-state change."""
+
+
 class MusicState:
     def __init__(self, bot: commands.Bot, guild: discord.Guild):
         self.bot = bot
@@ -6507,7 +6554,29 @@ class MusicState:
             if vc and vc.is_connected():
                 await vc.move_to(channel)
                 return vc
-            return await channel.connect(self_deaf=True)
+            return await channel.connect(cls=MusicVoiceClient, self_deaf=True)
+
+    def _check_voice_output(self, vc: discord.VoiceClient) -> None:
+        member = self.guild.me
+        if member is None:
+            return
+        channel = vc.channel
+        voice = member.voice
+        if voice and voice.channel == channel and (voice.mute or voice.self_mute or voice.suppress):
+            raise VoiceOutputBlocked(tr(self.guild.id, "voice_output_muted"))
+        if not channel.permissions_for(member).speak:
+            raise VoiceOutputBlocked(tr(self.guild.id, "voice_output_no_speak"))
+
+    async def _ready_voice_connection(self, vc: MusicVoiceClient) -> MusicVoiceConnection:
+        self._check_voice_output(vc)
+        connection = vc._connection
+        # The voice handshake can finish before Discord's end-to-end encryption is ready.
+        deadline = time.monotonic() + 5.0
+        while connection.dave_protocol_version and not connection.can_encrypt:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Discord voice encryption did not become ready")
+            await asyncio.sleep(0.05)
+        return connection
 
     def _opus_kwargs(self, vc: discord.VoiceClient) -> Dict[str, Any]:
         """Encoder settings for VoiceClient.play().
@@ -6634,10 +6703,7 @@ class MusicState:
             if not vc or not vc.is_connected():
                 raise RuntimeError("Not connected")
 
-            member = self.guild.me
-            voice_state = member.voice if member else None
-            if voice_state and voice_state.channel == vc.channel and (voice_state.mute or voice_state.suppress):
-                raise RuntimeError("Discord has muted the bot or the bot is in the Stage audience")
+            self._check_voice_output(vc)
 
             # Decide audio input: cache (fast) -> stream (fallback)
             audio_input: Optional[str] = None
@@ -6732,6 +6798,9 @@ class MusicState:
                         audio_cache.ensure_cached(track.webpage_url, stream_url=stream_url, info=info),
                         name=f"cache_bg:{self.guild.id}",
                     )
+
+            connection = await self._ready_voice_connection(vc)
+            packets_before_start = vc.audio_packets_sent
 
             # FFmpeg opts (seek/reconnect)
             is_remote = bool(audio_input and audio_input.startswith(("http://", "https://")))
@@ -6833,8 +6902,14 @@ class MusicState:
                         log.warning("voice reconnect failed guild=%s: %r", self.guild.id, e2)
                     vc = self.voice()
                     if vc and vc.is_connected():
-                        self._play_source(vc, source, _after)
-                        started = True
+                        try:
+                            connection = await self._ready_voice_connection(vc)
+                            packets_before_start = vc.audio_packets_sent
+                            self._play_source(vc, source, _after)
+                            started = True
+                        except (Exception, asyncio.CancelledError):
+                            source.cleanup()
+                            raise
 
             if not started:
                 # This is the branch the old code did not have. When last_voice_channel_id was
@@ -6848,15 +6923,20 @@ class MusicState:
                     pass
                 raise RuntimeError("Not connected")
 
-            # VoiceClient.play() only starts a thread. Confirm it has handed off a frame
-            # before announcing playback or counting a track as started.
+            # VoiceClient.play() only starts a thread. Verify the local UDP socket
+            # accepted a song packet before announcing playback.
             deadline = time.monotonic() + 25.0
             try:
-                while not self._frames_played():
-                    if self._next_event.is_set():
-                        raise RuntimeError("Audio ended before the Discord voice player processed a frame")
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("The Discord voice player produced no audio frames within 25 seconds")
+                while vc.audio_packets_sent == packets_before_start:
+                    ended = self._next_event.is_set()
+                    if ended or time.monotonic() >= deadline:
+                        if connection.last_send_error:
+                            raise RuntimeError(
+                                "Could not send audio packets to Discord over UDP"
+                            ) from connection.last_send_error
+                        if ended:
+                            raise RuntimeError("Audio ended before Discord voice playback started")
+                        raise RuntimeError("Discord voice playback did not start within 25 seconds")
                     await asyncio.sleep(0.05)
             except (RuntimeError, asyncio.CancelledError):
                 if pid == self._playback_id:
@@ -7728,6 +7808,19 @@ class MusicState:
             self._force_end("after_callback_lost")
             return
 
+        try:
+            self._check_voice_output(vc)
+        except VoiceOutputBlocked as exc:
+            await self._fail_current(exc)
+            return
+        connection = vc._connection
+        failure_since = connection.send_failure_since
+        if failure_since is not None and time.monotonic() - failure_since >= PLAYER_STALL_SECONDS:
+            log.warning("Discord voice UDP send stalled guild=%s: %r", self.guild.id, connection.last_send_error)
+            self._resolve_seek = int(self._seek_offset + self.played_seconds())
+            await self._fail_current(RuntimeError("Could not send audio packets to Discord over UDP"))
+            return
+
         if not self._frames_advanced():
             stalled_for = time.monotonic() - self._stall_since
             if stalled_for >= PLAYER_STALL_SECONDS:
@@ -7865,7 +7958,10 @@ class MusicState:
             "Playback start failed guild=%s track=%s: %r",
             self.guild.id, getattr(self.current, "title", "?"), exc,
         )
-        self._play_failures += 1
+        if isinstance(exc, VoiceOutputBlocked):
+            self._play_failures = PLAYER_PLAY_RETRIES + 1
+        else:
+            self._play_failures += 1
         self._play_error = self._describe_play_error(exc)
         self._set_state(PlayerLoopState.FAILED, reason=reason)
 
@@ -7879,6 +7975,8 @@ class MusicState:
             )
         # YtdlpExtractionError's message already carries the friendly, categorised hint built by
         # _ytdlp_user_hint_from_error.
+        if isinstance(exc, VoiceOutputBlocked):
+            return str(exc)
         if isinstance(exc, YtdlpExtractionError):
             msg = str(exc).strip()
             if msg:
@@ -8937,53 +9035,3 @@ def _sanitize_play_query(query: Optional[str]) -> str:
         q = q.split("▸", 1)[1]
         q = re.sub(r"\s-\s\d{1,2}:\d{2}(?::\d{2})?\s*$", "", q)
     return re.sub(r"\s+", " ", q).strip()[:200]
-
-
-# ---- YouTube suggest (used by play autocomplete) ----
-_PLAY_AC_RESULT_CACHE: Dict[str, Tuple[float, List[dict]]] = {}
-PLAY_AC_RESULT_TTL = _env_float("PLAY_AC_RESULT_TTL", 600.0)
-PLAY_AC_SEARCH_LIMIT = max(5, min(20, _env_int("PLAY_AC_SEARCH_LIMIT", 15)))
-YT_SUGGEST_URL = "https://suggestqueries-clients6.youtube.com/complete/search"
-
-
-def _play_ac_cache_get(norm_q: str) -> Optional[List[dict]]:
-    item = _PLAY_AC_RESULT_CACHE.get(norm_q)
-    if not item:
-        return None
-    ts, entries = item
-    if time.time() - ts > PLAY_AC_RESULT_TTL:
-        _PLAY_AC_RESULT_CACHE.pop(norm_q, None)
-        return None
-    return entries
-
-
-def _play_ac_cache_put(norm_q: str, entries: List[dict]) -> None:
-    if not entries:
-        return
-    if len(_PLAY_AC_RESULT_CACHE) > 500:
-        for k in sorted(_PLAY_AC_RESULT_CACHE, key=lambda k: _PLAY_AC_RESULT_CACHE[k][0])[:100]:
-            _PLAY_AC_RESULT_CACHE.pop(k, None)
-    _PLAY_AC_RESULT_CACHE[norm_q] = (time.time(), entries)
-
-
-async def _yt_suggest(q: str, timeout: float = 0.9) -> List[str]:
-    try:
-        params = {"client": "youtube", "ds": "yt", "hl": "vi", "gl": "VN", "q": q}
-        async with aiohttp.ClientSession() as session:
-            async with session.get(YT_SUGGEST_URL, params=params,
-                                   timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                if resp.status != 200:
-                    return []
-                text = await resp.text()
-        m = re.search(r"\((.*)\)\s*$", text, re.S)
-        data = json.loads(m.group(1) if m else text)
-        out: List[str] = []
-        for item in (data[1] if isinstance(data, list) and len(data) > 1 else []):
-            sug = item[0] if isinstance(item, list) and item else item
-            if isinstance(sug, str) and sug.strip():
-                out.append(sug.strip())
-        return out[:10]
-    except Exception:
-        return []
-
-

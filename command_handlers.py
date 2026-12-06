@@ -1100,32 +1100,8 @@ def _sanitize_play_query(query: Optional[str]) -> str:
 
 
 # ---------------------------------------------------------------------------------------------
-# /play autocomplete: cache video results for Discord's short response window
-# ---------------------------------------------------------------------------------------------
-_PLAY_AC_RESULT_CACHE: Dict[str, Tuple[float, List[dict]]] = {}
-PLAY_AC_RESULT_TTL = _env_float("PLAY_AC_RESULT_TTL", 600.0)
-PLAY_AC_SEARCH_LIMIT = max(5, min(20, _env_int("PLAY_AC_SEARCH_LIMIT", 15)))  # 1 request YouTube (~20/page)
-
-
-def _play_ac_cache_get(norm_q: str) -> Optional[List[dict]]:
-    item = _PLAY_AC_RESULT_CACHE.get(norm_q)
-    if not item:
-        return None
-    ts, entries = item
-    if time.time() - ts > PLAY_AC_RESULT_TTL:
-        _PLAY_AC_RESULT_CACHE.pop(norm_q, None)
-        return None
-    return entries
-
-
-def _play_ac_cache_put(norm_q: str, entries: List[dict]) -> None:
-    if not entries:
-        return
-    if len(_PLAY_AC_RESULT_CACHE) > 500:
-        # bỏ 100 mục cũ nhất
-        for k in sorted(_PLAY_AC_RESULT_CACHE, key=lambda k: _PLAY_AC_RESULT_CACHE[k][0])[:100]:
-            _PLAY_AC_RESULT_CACHE.pop(k, None)
-    _PLAY_AC_RESULT_CACHE[norm_q] = (time.time(), entries)
+# One YouTube search page is enough to fill Discord's dropdown.
+PLAY_AC_SEARCH_LIMIT = max(5, min(20, _env_int("PLAY_AC_SEARCH_LIMIT", 15)))
 
 
 @play.autocomplete("query")
@@ -1148,16 +1124,11 @@ async def play_autocomplete(
 
     # Leave time for Discord's response request even if search consumes its full budget.
     age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
-    budget = min(AUTOCOMPLETE_TIMEOUT, 2.0 - max(0.0, age))
+    budget = min(AUTOCOMPLETE_TIMEOUT, 2.5 - max(0.0, age))
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         return []
 
-    norm_q = _norm_text(cur)
-
-    async def _debounced_fetch(q: str, nq: str) -> List[dict]:
-        cached = _play_ac_cache_get(nq)
-        if cached is not None:
-            return cached
+    async def _debounced_fetch(q: str) -> List[dict]:
         # Debounce nhỏ để coalesce nhiều phím gõ thành 1 lần search
         d = PLAY_AUTOCOMPLETE_DEBOUNCE_SEC
         # Query càng dài thì càng "chắc" -> giảm delay
@@ -1166,25 +1137,16 @@ async def play_autocomplete(
         if d > 0:
             await asyncio.sleep(d)
         # <=20 kết quả = đúng 1 request tới YouTube. 25 buộc yt-dlp tải trang 2 -> hay quá 3s.
-        entries = await ytdlp_search_flat(q, limit=PLAY_AC_SEARCH_LIMIT, engine="yt")
-        _play_ac_cache_put(nq, entries)
-        return entries
+        return await ytdlp_search_flat(q, limit=PLAY_AC_SEARCH_LIMIT, engine="yt")
 
-    # Cancel task cũ (best-effort) nếu query đã đổi
-    prev = _play_ac_tasks.get(state_key)
-    if prev and prev[0] != norm_q:
-        task = prev[1]
-        if not task.done():
-            task.cancel()
-
-    # Reuse task nếu cùng query; còn không thì tạo task mới
-    task: asyncio.Task
-    prev = _play_ac_tasks.get(state_key)
-    if prev and prev[0] == norm_q:
-        task = prev[1]
+    previous = _play_ac_tasks.get(state_key)
+    if previous and previous[0] == cur and not previous[1].done():
+        task = previous[1]
     else:
-        task = asyncio.create_task(_debounced_fetch(cur, norm_q))
-        _play_ac_tasks[state_key] = (norm_q, task)
+        if previous and not previous[1].done():
+            previous[1].cancel()
+        task = asyncio.create_task(_debounced_fetch(cur))
+        _play_ac_tasks[state_key] = (cur, task)
 
         def _cleanup(_t: asyncio.Task) -> None:
             if not _t.cancelled():
@@ -1202,6 +1164,7 @@ async def play_autocomplete(
             raise
         entries = []
     except asyncio.TimeoutError:
+        log.debug("YouTube autocomplete exceeded Discord response budget (guild=%s)", gid)
         entries = []
     except Exception as exc:
         log.debug("play autocomplete search failed: %s", exc)
@@ -1213,13 +1176,6 @@ async def play_autocomplete(
             tracks.append(Track.from_ytdlp_info(entry, requester_id=requester_id))
         except (TypeError, ValueError, AttributeError):
             continue
-
-    if not tracks:
-        tracks = [
-            Track(id=match.id, title=match.title, webpage_url=match.webpage_url,
-                  duration=match.duration, thumbnail=match.thumbnail, requester_id=requester_id)
-            for match in cache_search(cur, limit=10)
-        ]
 
     # Rank video matches by title.
     qn_title = _norm_text(cur)

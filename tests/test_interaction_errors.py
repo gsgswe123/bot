@@ -66,7 +66,6 @@ async def test_play_autocomplete_returns_youtube_video_links(monkeypatch, tmp_pa
     ]
     search = AsyncMock(return_value=entries)
     monkeypatch.setattr(handlers, "_play_ac_tasks", {})
-    monkeypatch.setattr(handlers, "_PLAY_AC_RESULT_CACHE", {})
     monkeypatch.setattr(handlers, "PLAY_AUTOCOMPLETE_DEBOUNCE_SEC", 0)
     monkeypatch.setattr(handlers, "ytdlp_search_flat", search)
     response = SimpleNamespace(is_done=Mock(return_value=False), autocomplete=AsyncMock())
@@ -79,6 +78,8 @@ async def test_play_autocomplete_returns_youtube_video_links(monkeypatch, tmp_pa
     )
 
     search.assert_awaited_once_with("sóng gió", limit=handlers.PLAY_AC_SEARCH_LIMIT, engine="yt")
+    await handlers.play_autocomplete(interaction, "sóng gió")
+    assert search.await_count == 2
     choices = response.autocomplete.await_args.args[0]
     assert {choice.value for choice in choices} == {
         "https://youtu.be/j8U06veqxdU", "https://youtu.be/example1234",
@@ -87,7 +88,7 @@ async def test_play_autocomplete_returns_youtube_video_links(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_play_autocomplete_cleans_label_and_uses_cached_video(monkeypatch, tmp_path):
+async def test_play_autocomplete_cleans_label_and_ignores_cached_video(monkeypatch, tmp_path):
     monkeypatch.setenv("MUSICBOT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("YTDLP_COOKIES_FILE", "")
     import command_handlers as handlers
@@ -100,7 +101,6 @@ async def test_play_autocomplete_cleans_label_and_uses_cached_video(monkeypatch,
     cache = Mock(return_value=[video])
     search = AsyncMock(return_value=[])
     monkeypatch.setattr(handlers, "_play_ac_tasks", {})
-    monkeypatch.setattr(handlers, "_PLAY_AC_RESULT_CACHE", {})
     monkeypatch.setattr(handlers, "PLAY_AUTOCOMPLETE_DEBOUNCE_SEC", 0)
     monkeypatch.setattr(handlers, "ytdlp_search_flat", search)
     monkeypatch.setattr(handlers, "cache_search", cache)
@@ -111,6 +111,5 @@ async def test_play_autocomplete_cleans_label_and_uses_cached_video(monkeypatch,
     choices = await handlers.play_autocomplete(interaction, "🔎 yt-dlp: 🔎 yt-dlp: sóng gió")
 
     assert search.await_args.args == ("sóng gió",)
-    cache.assert_called_once_with("sóng gió", limit=10)
-    assert [choice.value for choice in choices] == [video.webpage_url]
-    assert "yt-dlp:" not in choices[0].name
+    cache.assert_not_called()
+    assert choices == []
