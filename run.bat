@@ -158,8 +158,8 @@ if "%NEED_INSTALL%"=="1" (
         echo         Common causes:
         echo           - no network / proxy blocking PyPI
         echo           - Python older than 3.10
-        echo           - discord.py[voice] cannot resolve PyNaCl; if so, try:
-        echo               "%VENV_PY%" -m pip install "discord.py==2.7.1" "PyNaCl" "davey" "audioop-lts"
+        echo           - no compatible voice wheel for this Python or Windows architecture
+        echo         After correcting the issue, run: run.bat --update
         goto fail
     )
     REM Redirect first: "echo %VAR%>file" would eat a trailing digit into the ">".

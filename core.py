@@ -4139,6 +4139,7 @@ def ytdlp_options(
     clients: Optional[List[str]] = None,
     use_cookies: bool = True,
     writable_cookies: bool = True,
+    prepare_runtime: bool = True,
 ) -> Tuple[dict, Any]:
     """Build yt-dlp options and a cleanup callback.
 
@@ -4151,11 +4152,12 @@ def ytdlp_options(
     `with yt_dlp.YoutubeDL(opts)` block has exited, so yt-dlp's save-on-close completes
     while we still hold the jar.
     """
-    # Prepare YT deps (best-effort). If this fails, we still try, but we emit clear logs.
-    try:
-        ensure_youtube_stack()
-    except Exception:
-        pass
+    # Flat metadata search does not solve player challenges or need a JS runtime.
+    if prepare_runtime:
+        try:
+            ensure_youtube_stack()
+        except Exception:
+            pass
 
     # Deep copy: dict() alone is a SHALLOW copy, so the nested "extractor_args" /
     # "http_headers" dicts would be shared with the module-level base. The per-attempt
@@ -5247,7 +5249,9 @@ def _search_cache_set(key: str, tracks: List[Track]) -> None:
     _search_cache_keys.append(key)
 
 
-async def ytdlp_search_flat(query: str, *, limit: int = 10, engine: str = "yt") -> List[dict]:
+async def ytdlp_search_flat(
+    query: str, *, limit: int = 10, engine: str = "yt", quick: bool = False
+) -> List[dict]:
     """Fast keyword search using yt-dlp with extract_flat to reduce requests."""
     loop = asyncio.get_running_loop()
     q = query.strip()
@@ -5270,6 +5274,7 @@ async def ytdlp_search_flat(query: str, *, limit: int = 10, engine: str = "yt") 
         opts, cleanup = ytdlp_options(
             use_cookies=_env_bool("YTDLP_SEARCH_COOKIES", True),
             writable_cookies=False,
+            prepare_runtime=False,
         )
         try:
             opts = dict(opts)
@@ -5278,6 +5283,12 @@ async def ytdlp_search_flat(query: str, *, limit: int = 10, engine: str = "yt") 
             opts["retries"] = _env_int("YTDLP_SEARCH_RETRIES", _env_int("YTDLP_RETRIES", 1))
             opts["extractor_retries"] = _env_int("YTDLP_SEARCH_EXTRACTOR_RETRIES", 1)
             opts["fragment_retries"] = _env_int("YTDLP_SEARCH_FRAGMENT_RETRIES", 1)
+            if quick and engine == "yt":
+                # Search metadata comes from the API response. Skip the separate client
+                # configuration page and leave retrying to the submitted /search command.
+                opts.setdefault("extractor_args", {}).setdefault("youtubetab", {})["skip"] = ["webpage"]
+                opts["retries"] = 0
+                opts["extractor_retries"] = 0
             opts["noplaylist"] = True
             opts["extract_flat"] = "in_playlist"
             opts["skip_download"] = True
@@ -6574,6 +6585,14 @@ class MusicState:
         deadline = time.monotonic() + 5.0
         while connection.dave_protocol_version and not connection.can_encrypt:
             if time.monotonic() >= deadline:
+                async with self._voice_lock:
+                    if connection.can_encrypt or not connection.dave_protocol_version:
+                        return connection
+                    if vc is self.voice():
+                        log.warning("Discord voice encryption did not become ready (protocol=%s); reconnecting on retry",
+                                    connection.dave_protocol_version)
+                        self.mark_intentional_disconnect()
+                        await vc.disconnect(force=True)
                 raise RuntimeError("Discord voice encryption did not become ready")
             await asyncio.sleep(0.05)
         return connection
@@ -6703,7 +6722,7 @@ class MusicState:
             if not vc or not vc.is_connected():
                 raise RuntimeError("Not connected")
 
-            self._check_voice_output(vc)
+            await self._ready_voice_connection(vc)
 
             # Decide audio input: cache (fast) -> stream (fallback)
             audio_input: Optional[str] = None

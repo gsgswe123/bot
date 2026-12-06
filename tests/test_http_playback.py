@@ -197,3 +197,24 @@ async def test_voice_start_waits_for_negotiated_encryption(monkeypatch):
     monkeypatch.setattr(core.asyncio, "sleep", wait)
     assert await core.MusicState._ready_voice_connection(state, vc) is connection
     wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_dave_timeout_retires_voice_connection(monkeypatch):
+    import core
+
+    stuck = SimpleNamespace(dave_protocol_version=1, can_encrypt=False)
+    vc = SimpleNamespace(_connection=stuck, disconnect=AsyncMock())
+    state = SimpleNamespace(
+        _check_voice_output=Mock(),
+        _voice_lock=asyncio.Lock(),
+        voice=Mock(return_value=vc),
+        mark_intentional_disconnect=Mock(),
+    )
+    clock = SimpleNamespace(monotonic=Mock(side_effect=[100.0, 106.0]))
+    monkeypatch.setattr(core, "time", clock)
+
+    with pytest.raises(RuntimeError, match="voice encryption"):
+        await core.MusicState._ready_voice_connection(state, vc)
+    state.mark_intentional_disconnect.assert_called_once()
+    vc.disconnect.assert_awaited_once_with(force=True)

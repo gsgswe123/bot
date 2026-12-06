@@ -4,6 +4,9 @@
 # upgrade the other, and a stale yt-dlp is the single most common cause of "YouTube blocks my bot".
 
 discord.py[voice]==2.7.1
+# discord.py 2.7.1 requires the DAVE transition behavior from davey 0.1.x.
+# https://github.com/Rapptz/discord.py/issues/10557
+davey==0.1.7
 audioop-lts==0.2.2; python_version >= "3.13"
 aiohttp==3.13.3
 

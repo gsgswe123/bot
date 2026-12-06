@@ -1104,6 +1104,25 @@ def _sanitize_play_query(query: Optional[str]) -> str:
 PLAY_AC_SEARCH_LIMIT = max(5, min(20, _env_int("PLAY_AC_SEARCH_LIMIT", 15)))
 
 
+def _youtube_video_results(entries: List[dict], requester_id: Optional[int]) -> List[Track]:
+    tracks: List[Track] = []
+    seen: set[str] = set()
+    for entry in entries:
+        try:
+            track = Track.from_ytdlp_info(entry, requester_id=requester_id)
+            host = urlsplit(track.webpage_url or "").hostname or ""
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if host != "youtu.be" and host != "youtube.com" and not host.endswith(".youtube.com"):
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", track.id or "") or track.id in seen:
+            continue
+        seen.add(track.id)
+        track.webpage_url = f"https://youtu.be/{track.id}"
+        tracks.append(track)
+    return tracks
+
+
 @play.autocomplete("query")
 async def play_autocomplete(
     interaction: discord.Interaction, current: str
@@ -1124,7 +1143,7 @@ async def play_autocomplete(
 
     # Leave time for Discord's response request even if search consumes its full budget.
     age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
-    budget = min(AUTOCOMPLETE_TIMEOUT, 2.5 - max(0.0, age))
+    budget = min(AUTOCOMPLETE_TIMEOUT, 2.65 - max(0.0, age))
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         return []
 
@@ -1137,7 +1156,7 @@ async def play_autocomplete(
         if d > 0:
             await asyncio.sleep(d)
         # <=20 kết quả = đúng 1 request tới YouTube. 25 buộc yt-dlp tải trang 2 -> hay quá 3s.
-        return await ytdlp_search_flat(q, limit=PLAY_AC_SEARCH_LIMIT, engine="yt")
+        return await ytdlp_search_flat(q, limit=PLAY_AC_SEARCH_LIMIT, engine="yt", quick=True)
 
     previous = _play_ac_tasks.get(state_key)
     if previous and previous[0] == cur and not previous[1].done():
@@ -1170,12 +1189,7 @@ async def play_autocomplete(
         log.debug("play autocomplete search failed: %s", exc)
         entries = []
 
-    tracks: List[Track] = []
-    for entry in entries[:25]:
-        try:
-            tracks.append(Track.from_ytdlp_info(entry, requester_id=requester_id))
-        except (TypeError, ValueError, AttributeError):
-            continue
+    tracks = _youtube_video_results(entries[:25], requester_id)
 
     # Rank video matches by title.
     qn_title = _norm_text(cur)
@@ -1205,24 +1219,10 @@ async def play_autocomplete(
 
     # --- Build Discord choices (max 25) ---
     out: List[app_commands.Choice[str]] = []
-    seen: set[str] = set()
 
     for t in tracks:
         title = (t.title or "").strip() or "(unknown)"
         dur = fmt_duration_mmss(t.duration)
-
-        try:
-            host = urlsplit(t.webpage_url or "").hostname or ""
-        except ValueError:
-            continue
-        if host != "youtu.be" and host != "youtube.com" and not host.endswith(".youtube.com"):
-            continue
-        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", t.id or ""):
-            continue
-        value = f"https://youtu.be/{t.id}"
-        if value in seen:
-            continue
-        seen.add(value)
 
         # Discord client đôi khi filter theo chuỗi đang gõ (accent-sensitive).
         # Nếu title không chứa đúng input (ví dụ gõ sai dấu), option có thể bị ẩn.
@@ -1235,28 +1235,33 @@ async def play_autocomplete(
         if len(name) > 100:
             name = name[:97] + "…"
 
-        out.append(app_commands.Choice(name=name, value=value))
+        out.append(app_commands.Choice(name=name, value=t.webpage_url))
         if len(out) >= 25:
             break
 
     return out
 
 
-@bot.tree.command(name="search", description="🔎 Search top results và chọn để play (premium picker)")
+@bot.tree.command(name="search", description="🔎 Tìm video trực tiếp trên YouTube rồi chọn bài")
 @app_commands.describe(query="Từ khoá")
 async def search(interaction: discord.Interaction, query: str):
     await interaction.response.defer(ephemeral=True)
     if not interaction.guild:
         return
-    q = query.strip()
+    q = _sanitize_play_query(query)
     try:
-        picks = await search_tracks(q, limit=25, requester_id=interaction.user.id, allow_cache_fallback=False)
-    except Exception as e:
-        await interaction.followup.send(f"❌ Search lỗi: {e}", ephemeral=True)
+        entries = await asyncio.wait_for(ytdlp_search_flat(q, limit=20, engine="yt"), timeout=20)
+    except asyncio.TimeoutError:
+        await interaction.followup.send("⏱️ YouTube chưa trả kết quả tìm kiếm. Hãy thử lại.", ephemeral=True)
+        return
+    except Exception as exc:
+        log.warning("YouTube search failed guild=%s: %s", interaction.guild.id, exc)
+        await interaction.followup.send("❌ Không tìm được video từ YouTube.", ephemeral=True)
         return
 
+    picks = _youtube_video_results(entries, interaction.user.id)
     if not picks:
-        await interaction.followup.send("❌ Không có kết quả.", ephemeral=True)
+        await interaction.followup.send("❌ YouTube không trả về video phù hợp.", ephemeral=True)
         return
 
     embed = discord.Embed(title=tr(interaction.guild.id, "search_pick"), color=discord.Color.blurple())
