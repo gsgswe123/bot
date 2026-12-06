@@ -6574,9 +6574,8 @@ class MusicState:
 
         For long streams (1h+), the previous -analyzeduration 5M -probesize 10M caused
         progressively worse latency and memory buildup: ffmpeg buffers and scans up to those
-        byte counts at startup, and for a 1h HLS/MPEG-DASH stream that compounds across the
-        duration. Using -nostats + reduced analyze limits + -max_reload keeps the pipe lean
-        so long tracks don't slow down over time.
+        byte counts at startup. Keep these options valid for ordinary HTTP audio as well as
+        manifests: HLS demuxer and MP4 muxer options do not belong to this common input path.
         """
         parts: List[str] = []
         cpu = ffmpeg_cpu_flags()
@@ -6597,18 +6596,8 @@ class MusicState:
             # without buffering megabytes of long segments.
             "-analyzeduration 2M",
             "-probesize 2M",
-            # Limit how many times ffmpeg will retry reading fragments. Without this, a
-            # stalled fragment in a long stream can cause unbounded retry loops.
-            "-max_reload 5",
-            # Limit the packet queue size so ffmpeg doesn't buffer unbounded amounts of
-            # data during long streams, which causes the progressive slowdown on 1h+ tracks.
+            # Limit the packet queue for long streams.
             "-thread_queue_size 4096",
-            # Flush packets immediately instead of buffering, keeping latency low for
-            # long streams.
-            "-flush_packets 1",
-            # For HLS streams (common for 1h+ content), set a reasonable fragment duration
-            # target so the player buffer stays small.
-            "-frag_duration 10000000",
             "-fflags +genpts+igndts",
         ]
         base = " ".join(parts)

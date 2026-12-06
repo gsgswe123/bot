@@ -1133,7 +1133,7 @@ async def _yt_suggest(q: str, timeout: float = 0.9) -> List[str]:
     """Gợi ý từ khoá của YouTube (~100-300ms, không cần cookie/yt-dlp)."""
     try:
         params = {"client": "youtube", "ds": "yt", "hl": "vi", "gl": "VN", "q": q}
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.get(YT_SUGGEST_URL, params=params,
                                    timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
                 if resp.status != 200:
@@ -1156,16 +1156,7 @@ async def _yt_suggest(q: str, timeout: float = 0.9) -> List[str]:
 async def play_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> List[app_commands.Choice[str]]:
-    """🔎 /play autocomplete (YT-DLP search, up to 25 results)
-
-    Yêu cầu của Discord: trả kết quả < 3s.
-    ✅ Ưu tiên: **kết quả tìm kiếm từ yt-dlp** (không lấy từ local track cache).
-    ✅ Giữ bot phản hồi nhanh bằng cách:
-      - yt-dlp `extract_flat` + timeout
-      - semaphore riêng cho SEARCH để không bị kẹt bởi extraction stream
-      - debounce theo phím gõ (coalesce) để không spam yt-dlp
-      - luôn trả về ít nhất 1 lựa chọn (fallback)
-    """
+    """Return video matches or keyword suggestions within Discord's response window."""
 
     cur = (current or "").strip()
     if not cur or len(cur) < AUTOCOMPLETE_MIN_CHARS:
@@ -1183,7 +1174,7 @@ async def play_autocomplete(
 
     # Leave time for Discord's response request even if search consumes its full budget.
     age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
-    budget = min(AUTOCOMPLETE_TIMEOUT, 2.5 - max(0.0, age))
+    budget = min(AUTOCOMPLETE_TIMEOUT, 2.0 - max(0.0, age))
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         qv = cur[:100]
         return [app_commands.Choice(name=f"🔎 yt-dlp: {cur}"[:100], value=qv)]
@@ -1191,9 +1182,6 @@ async def play_autocomplete(
     norm_q = _norm_text(cur)
 
     deadline = asyncio.get_running_loop().time() + budget
-
-    # Bắt đầu lấy gợi ý từ khoá song song (rẻ, ~200ms) để luôn có thứ hiển thị nếu yt-dlp trễ.
-    suggest_task = asyncio.create_task(_yt_suggest(cur))
 
     async def _debounced_fetch(q: str, nq: str) -> List[dict]:
         cached = _play_ac_cache_get(nq)
@@ -1228,38 +1216,43 @@ async def play_autocomplete(
         _play_ac_tasks[state_key] = (norm_q, task)
 
         def _cleanup(_t: asyncio.Task) -> None:
+            if not _t.cancelled():
+                _t.exception()
             cur_pair = _play_ac_tasks.get(state_key)
             if cur_pair and cur_pair[1] is _t:
                 _play_ac_tasks.pop(state_key, None)
 
         task.add_done_callback(_cleanup)
 
-    # --- YT-DLP SEARCH (NO LOCAL CACHE) ---
-    tracks: List[Track] = []
+    suggest_task = asyncio.create_task(_yt_suggest(cur, timeout=min(0.9, budget)))
+    pending = {task, suggest_task}
+    entries: List[dict] = []
+    suggestions: List[str] = []
     try:
-        entries = await asyncio.wait_for(asyncio.shield(task), timeout=budget)
-        seen_url: set[str] = set()
-        for e in (entries or [])[:25]:
-            try:
-                t = Track.from_ytdlp_info(e, requester_id=requester_id)
-                url = (t.webpage_url or "").strip()
-                if not url or url in seen_url:
-                    continue
-                seen_url.add(url)
-                tracks.append(t)
-                if len(tracks) >= 25:
-                    break
-            except Exception:
-                continue
-    except asyncio.TimeoutError:
-        # Task vẫn chạy (đã shield) và sẽ ghi cache -> lần gõ tiếp theo hit cache tức thì.
-        tracks = []
-    except asyncio.CancelledError:
-        # Interaction này bị supersede bởi query mới hơn -> trả fallback
-        tracks = []
-    except Exception as e:
-        log.debug("play_autocomplete yt-dlp error: %s", e)
-        tracks = []
+        while pending and not (entries or suggestions):
+            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                break
+            if task in done and not task.cancelled():
+                try:
+                    entries = task.result()
+                except Exception as exc:
+                    log.debug("play autocomplete search failed: %s", exc)
+            if suggest_task in done:
+                suggestions = suggest_task.result()
+    finally:
+        suggest_task.cancel()
+        # Keep the shared video lookup running so subsequent requests can use its results.
+
+    tracks: List[Track] = []
+    for entry in entries[:25]:
+        try:
+            tracks.append(Track.from_ytdlp_info(entry, requester_id=requester_id))
+        except (TypeError, ValueError, AttributeError):
+            continue
 
     # --- Rank nhẹ để khớp query tốt hơn (vẫn là kết quả yt-dlp) ---
     qn_title = _norm_text(cur)
@@ -1320,28 +1313,19 @@ async def play_autocomplete(
         if len(out) >= 25:
             break
 
-    # Fallback: yt-dlp không kịp -> dùng gợi ý từ khoá YouTube (value = từ khoá, /play sẽ
-    # resolve bằng ytsearch1). Luôn có ít nhất 1 lựa chọn.
     if not out:
-        qv = cur.strip().replace("\n", " ")[:100]
-        if qv:
-            out.append(app_commands.Choice(name=f"🔎 {cur}"[:100], value=qv))
-            seen.add(qv)
-        try:
-            remaining = max(0.0, deadline - asyncio.get_running_loop().time())
-            sugs = await asyncio.wait_for(suggest_task, timeout=min(0.6, remaining))
-        except Exception:
-            sugs = []
-        for sug in sugs:
-            v = sug[:100]
-            if v in seen:
+        qv = cur.replace("\n", " ")[:100]
+        out.append(app_commands.Choice(name=f"🔎 {cur}"[:100], value=qv))
+        seen.add(qv.casefold())
+        for suggestion in suggestions:
+            value = suggestion.strip()[:100]
+            if not value or value.casefold() in seen:
                 continue
-            seen.add(v)
-            out.append(app_commands.Choice(name=f"🔎 {sug}"[:100], value=v))
+            seen.add(value.casefold())
+            name = value if cur.casefold() in value.casefold() else f"{cur} ▸ {value}"
+            out.append(app_commands.Choice(name=f"🔎 {name}"[:100], value=value))
             if len(out) >= 25:
                 break
-    else:
-        suggest_task.cancel()
 
     return out
 
