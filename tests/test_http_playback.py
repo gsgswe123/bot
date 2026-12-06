@@ -51,8 +51,8 @@ def test_remote_opus_produces_pcm(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("valid_media", [True, False])
-async def test_cached_track_waits_for_an_audio_frame(monkeypatch, tmp_path, valid_media):
+@pytest.mark.parametrize("scenario", ["audio", "broken-cache", "udp-rejected"])
+async def test_cached_track_waits_for_an_audio_packet(monkeypatch, tmp_path, scenario):
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
         pytest.skip("FFmpeg is required to test audio decoding")
@@ -63,7 +63,7 @@ async def test_cached_track_waits_for_an_audio_frame(monkeypatch, tmp_path, vali
 
     monkeypatch.setattr(core, "FFMPEG_PATH", ffmpeg)
     media = tmp_path / "cached.mka"
-    if valid_media:
+    if scenario != "broken-cache":
         subprocess.run(
             [ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=0.3",
              "-c:a", "libopus", str(media)],
@@ -77,12 +77,26 @@ async def test_cached_track_waits_for_an_audio_frame(monkeypatch, tmp_path, vali
     monkeypatch.setattr(core, "CACHE_PREFETCH", False)
     monkeypatch.setattr(core, "LYRICS_PREFETCH", False)
     frames = []
+    connection = SimpleNamespace(
+        dave_protocol_version=0, last_send_error=None,
+    )
+
+    def send_audio_packet(data, *, encode):
+        if encode:
+            frames.append(data)
+            if scenario == "udp-rejected":
+                connection.last_send_error = OSError("UDP socket unavailable")
+            else:
+                vc.audio_packets_sent += 1
+
     vc = SimpleNamespace(
         _player=None,
+        audio_packets_sent=0,
+        _connection=connection,
         is_connected=lambda: True,
         ws=SimpleNamespace(speak=AsyncMock()),
         client=SimpleNamespace(loop=asyncio.get_running_loop()),
-        send_audio_packet=lambda data, *, encode: frames.append(data) if encode else None,
+        send_audio_packet=send_audio_packet,
     )
     guild = SimpleNamespace(id=1, me=None, voice_client=vc)
     vc.stop = lambda: vc._player.stop()
@@ -102,16 +116,84 @@ async def test_cached_track_waits_for_an_audio_frame(monkeypatch, tmp_path, vali
 
     monkeypatch.setattr(state, "_play_source", play_source)
     try:
-        if valid_media:
+        if scenario == "audio":
             await asyncio.wait_for(state._play(track), timeout=5)
             await asyncio.wait_for(publish.wait(), timeout=1)
             assert any(any(frame) for frame in frames)
         else:
-            with pytest.raises(RuntimeError, match="Audio ended before"):
+            message = "Audio ended before" if scenario == "broken-cache" else "over UDP"
+            with pytest.raises(RuntimeError, match=message):
                 await asyncio.wait_for(state._play(track), timeout=5)
-            assert not frames
+            assert bool(frames) is (scenario == "udp-rejected")
             assert not publish.is_set()
     finally:
         if vc._player:
             vc.stop()
             await asyncio.to_thread(vc._player.join, 3)
+
+
+def test_voice_client_counts_only_successful_pcm_sends(monkeypatch):
+    import core
+    import discord
+
+    client = core.MusicVoiceClient.__new__(core.MusicVoiceClient)
+    connection = core.MusicVoiceConnection.__new__(core.MusicVoiceConnection)
+    connection.packets_sent = 0
+    connection.send_failure_since = None
+    connection.last_send_error = None
+    connection.socket = Mock()
+    client._connection = connection
+
+    def send_packet(voice, data, *, encode):
+        try:
+            voice._connection.send_packet(data)
+        except OSError:
+            pass  # discord.py handles socket failures this way.
+
+    monkeypatch.setattr(discord.VoiceClient, "send_audio_packet", send_packet)
+    connection.socket.sendall.side_effect = OSError("UDP failed")
+    client.send_audio_packet(b"frame")
+    assert client.audio_packets_sent == 0
+    assert connection.send_failure_since is not None
+    assert isinstance(connection.last_send_error, OSError)
+
+    connection.socket.sendall.side_effect = None
+    client.send_audio_packet(b"silence", encode=False)
+    assert client.audio_packets_sent == 0
+    client.send_audio_packet(b"frame")
+    assert client.audio_packets_sent == 1
+    assert connection.send_failure_since is None
+    assert connection.last_send_error is None
+
+
+@pytest.mark.parametrize("mute,self_mute,suppress,speak", [
+    (True, False, False, True),
+    (False, True, False, True),
+    (False, False, True, True),
+    (False, False, False, False),
+])
+def test_voice_output_reports_blocked_channel(mute, self_mute, suppress, speak):
+    import core
+
+    channel = SimpleNamespace(permissions_for=lambda _: SimpleNamespace(speak=speak))
+    voice = SimpleNamespace(channel=channel, mute=mute, self_mute=self_mute, suppress=suppress)
+    state = SimpleNamespace(guild=SimpleNamespace(id=1, me=SimpleNamespace(voice=voice)))
+    with pytest.raises(core.VoiceOutputBlocked):
+        core.MusicState._check_voice_output(state, SimpleNamespace(channel=channel))
+
+
+@pytest.mark.asyncio
+async def test_voice_start_waits_for_negotiated_encryption(monkeypatch):
+    import core
+
+    connection = SimpleNamespace(dave_protocol_version=1, can_encrypt=False)
+    state = SimpleNamespace(_check_voice_output=Mock())
+    vc = SimpleNamespace(_connection=connection)
+
+    async def become_ready(_):
+        connection.can_encrypt = True
+
+    wait = AsyncMock(side_effect=become_ready)
+    monkeypatch.setattr(core.asyncio, "sleep", wait)
+    assert await core.MusicState._ready_voice_connection(state, vc) is connection
+    wait.assert_awaited_once()
