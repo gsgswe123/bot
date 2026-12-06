@@ -844,7 +844,11 @@ async def cookies_cmd(interaction: discord.Interaction, refresh: bool = False):
     else:
         embed.add_field(
             name="1. Your cookies.txt",
-            value="❌ Not found. Put `cookies.txt` next to the bot script or set `YTDLP_COOKIES_FILE`.",
+            value=(
+                "⚠️ Original missing. The bot can use the saved backup."
+                if bakp else
+                "❌ Not found. Put `cookies.txt` next to the bot script or set `YTDLP_COOKIES_FILE`."
+            ),
             inline=False,
         )
 
@@ -950,7 +954,8 @@ async def play(interaction: discord.Interaction, query: str, next: bool = False,
     if not vc_ch:
         return
 
-    await st.connect(vc_ch)
+    if not await connect_for_playback(interaction, st, vc_ch):
+        return
     st.last_text_channel_id = interaction.channel_id
     st.ensure_player()
 

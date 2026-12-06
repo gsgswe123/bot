@@ -27,6 +27,7 @@ import math
 import bisect
 import asyncio
 import threading
+import tempfile
 import logging
 from dataclasses import dataclass, asdict, field
 from collections import deque
@@ -37,7 +38,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 import aiohttp
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote, urlsplit
 import yt_dlp
 import sys
 import subprocess
@@ -321,7 +322,6 @@ METRICS_FILE = os.path.join(DATA_DIR, "metrics.json")
 
 YTDLP_COOKIES_FILE = os.getenv("YTDLP_COOKIES_FILE", "cookies.txt")  # optional
 COOKIE_BACKUP_FILE = os.path.join(DATA_DIR, "cookies_source_backup.txt")
-COOKIE_MIN_BYTES = 200  # heuristic: too small usually means broken/truncated cookies
 
 def _resolve_cookie_path() -> Optional[str]:
     """Resolve cookie file path robustly across panels/working directories."""
@@ -346,34 +346,21 @@ def _resolve_cookie_path() -> Optional[str]:
     return None
 
 def _cookiefile_is_probably_valid(path: str) -> bool:
+    """Accept complete Netscape exports containing at least one relevant cookie."""
+    relevant = False
     try:
-        if not os.path.exists(path):
-            return False
-        if os.path.getsize(path) < COOKIE_MIN_BYTES:
-            return False
-        with open(path, "rb") as f:
-            head = f.read(4096)
-        # Netscape cookie file often starts with these lines
-        head_text = head.decode("utf-8", errors="ignore")
-        if "Netscape HTTP Cookie File" not in head_text and "HTTP Cookie File" not in head_text:
-            # still allow, but require youtube domains appear soon
-            pass
-        # Check for youtube/google domains
-        sample = head_text.lower()
-        if ("youtube.com" in sample) or ("google.com" in sample) or ("accounts.google" in sample):
-            return True
-        # If not in first 4KB, check a bit more but cap memory
-        with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            for _ in range(200):
-                line = f.readline()
-                if not line:
-                    break
-                l = line.lower()
-                if "youtube.com" in l or "google.com" in l:
-                    return True
+        with open(path, encoding="utf-8-sig", errors="replace") as stream:
+            for line in stream:
+                if not line.strip() or (line.startswith("#") and not line.startswith(_HTTPONLY_PREFIX)):
+                    continue
+                fields = _split_cookie_row(line)
+                if not fields or not fields[5]:
+                    return False
+                relevant |= _cookie_domain_allowed(fields[0])
+    except OSError:
         return False
-    except Exception:
-        return False
+    return relevant
+
 
 def _file_sha256(path: str) -> Optional[str]:
     """Content hash of a file, or None if unreadable."""
@@ -401,101 +388,34 @@ def _make_writable(path: str) -> None:
         pass
 
 
-def _copy_over(src: str, dst: str) -> None:
-    """Copy src -> dst, clearing dst's read-only bit first."""
-    _make_writable(dst)
-    shutil.copyfile(src, dst)
-    _make_writable(dst)
-
-
 def _sync_cookie_backup() -> Optional[str]:
-    """Maintain a stable backup of the user's cookies.
-
-    Some panels/users report that their cookies.txt gets rewritten/truncated at runtime.
-    To make this robust:
-
-    - We keep a backup copy in DATA_DIR.
-    - We NEVER pass the original file to yt-dlp (only a disposable runtime copy).
-    - If the source file looks truncated/invalid vs the backup, we restore it.
-
-    Freshness is decided by content hash + mtime, never by file size: a re-exported cookie
-    file is frequently the same length or shorter than the old one, and the previous
-    size-based check both missed those refreshes and could overwrite a fresh export with an
-    expired backup.
-
-    Returns a path that should be safe to copy-from for runtime use.
-    """
-    src_path = _resolve_cookie_path()
-    if not src_path or not os.path.exists(src_path):
+    """Read the user's export and publish only complete snapshots to the backup."""
+    if not (YTDLP_COOKIES_FILE or "").strip():
         return None
+    source = _resolve_cookie_path()
+    fallback = COOKIE_BACKUP_FILE if _cookiefile_is_probably_valid(COOKIE_BACKUP_FILE) else None
+    if not source or not os.path.isfile(source):
+        return fallback
+    digest = _file_sha256(source)
+    if fallback and digest == _file_sha256(fallback):
+        return fallback
 
-    # Heuristic validation (doesn't block use; just helps warnings)
-    src_valid = True
+    staging = None
     try:
-        src_valid = _cookiefile_is_probably_valid(src_path)
-        if not src_valid:
-            log.warning("Cookies file found but may be invalid (size=%s): %s",
-                        os.path.getsize(src_path) if os.path.exists(src_path) else None, src_path)
-    except Exception:
-        pass
-
-    try:
-        src_size = os.path.getsize(src_path)
-    except Exception:
-        src_size = -1
-
-    # Ensure data dir
-    try:
-        os.makedirs(DATA_DIR, exist_ok=True)
-    except Exception:
-        pass
-
-    try:
-        if not os.path.exists(COOKIE_BACKUP_FILE):
-            # Create backup once
-            try:
-                _copy_over(src_path, COOKIE_BACKUP_FILE)
-                log.info("Created cookies backup (size=%d bytes)", src_size)
-            except Exception as e:
-                log.warning("Could not create cookies backup: %s", e)
-        else:
-            src_hash = _file_sha256(src_path)
-            bak_hash = _file_sha256(COOKIE_BACKUP_FILE)
-
-            if src_hash and bak_hash and src_hash != bak_hash:
-                bak_size = os.path.getsize(COOKIE_BACKUP_FILE)
-
-                # Decision rule, deliberately simple: the SOURCE wins whenever it still
-                # parses as a cookie file. Only a source that fails validation is treated as
-                # damaged and restored from the backup.
-                #
-                # Neither size nor mtime is used to pick a winner:
-                #   - size: a re-export legitimately shrinks when cookies expire or the user
-                #     logs out of other Google properties. The old "src_size < bak_size"
-                #     rule read that as truncation and overwrote the fresh export.
-                #   - mtime: shutil.copyfile does NOT preserve mtime, so right after any
-                #     sync the backup is stamped *newer* than the source it was copied from.
-                #     Any mtime comparison is therefore biased toward the backup.
-                if not src_valid:
-                    try:
-                        _copy_over(COOKIE_BACKUP_FILE, src_path)
-                        log.warning("cookies.txt no longer parses as a cookie file (%d -> %d bytes). "
-                                    "Restored from backup.", bak_size, src_size)
-                    except Exception as e:
-                        log.warning("cookies.txt looked damaged but restore failed: %s", e)
-                else:
-                    # Valid source that differs from the backup -> a fresh export. Adopt it.
-                    try:
-                        _copy_over(src_path, COOKIE_BACKUP_FILE)
-                        log.info("Refreshed cookies backup (size=%d bytes)", src_size)
-                    except Exception as e:
-                        log.warning("Could not refresh cookies backup: %s", e)
-    except Exception:
-        pass
-
-    if os.path.exists(COOKIE_BACKUP_FILE):
+        with tempfile.NamedTemporaryFile(dir=DATA_DIR, delete=False) as snapshot:
+            staging = Path(snapshot.name)
+            with open(source, "rb") as stream:
+                shutil.copyfileobj(stream, snapshot)
+        if _file_sha256(staging) != digest or not _cookiefile_is_probably_valid(staging):
+            return fallback
+        os.replace(staging, COOKIE_BACKUP_FILE)
         return COOKIE_BACKUP_FILE
-    return src_path
+    except OSError as exc:
+        log.warning("Could not refresh cookie backup: %s", exc)
+        return fallback or (source if _cookiefile_is_probably_valid(source) else None)
+    finally:
+        if staging is not None:
+            staging.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------------------
@@ -742,15 +662,10 @@ def acquire_runtime_cookiejar(*, writable: bool = True) -> Tuple[Optional[str], 
     `writable=False` returns a throwaway snapshot: correct for search/autocomplete, which
     are the concurrent paths and have no rotation worth keeping.
     """
-    if not _resolve_cookie_path():
-        return None, (lambda: None)
-
     if not writable:
         with _COOKIE_JAR_LOCK:
             path = _seed_runtime_cookiejar()
-        if not path:
-            return None, (lambda: None)
-        return _snapshot_runtime_cookiejar(path)
+            return _snapshot_runtime_cookiejar(path) if path else (None, (lambda: None))
 
     if not _COOKIE_JAR_LOCK.acquire(timeout=COOKIE_JAR_LOCK_TIMEOUT):
         # Another extraction is mid-flight. Degrade to a snapshot rather than block a
@@ -854,17 +769,13 @@ try:
     if _orphans:
         log.info("Removed %d orphaned cookie temp file(s) from %s", _orphans, DATA_DIR)
     _cookie_src = _resolve_cookie_path()
-    if _cookie_src and os.path.exists(_cookie_src):
+    if _cookie_src and os.path.isfile(_cookie_src):
         log.info("YouTube cookies source: %s (size=%d bytes)", _cookie_src, os.path.getsize(_cookie_src))
-        _bak = _sync_cookie_backup()
-        if _bak and os.path.exists(_bak):
-            log.info("YouTube cookies backup: %s (size=%d bytes)", _bak, os.path.getsize(_bak))
-        # Seed the runtime jar eagerly so the auth verdict shows up in the boot log rather
-        # than only on the first /play. This is the single most useful line for diagnosing
-        # a VPS that "imported cookies.txt perfectly" and still gets blocked.
-        with _COOKIE_JAR_LOCK:
-            _seed_runtime_cookiejar()
-    else:
+    with _COOKIE_JAR_LOCK:
+        _startup_cookie_jar = _seed_runtime_cookiejar()
+    if _startup_cookie_jar and not _cookie_src:
+        log.info("YouTube cookie export missing; using backup: %s", COOKIE_BACKUP_FILE)
+    if not _startup_cookie_jar:
         # Name every path that was tried. "I uploaded cookies.txt and it still says not
         # found" is almost always a path mismatch -- the panel's working directory is not
         # the script directory -- and without this line there is nothing to compare against.
@@ -2216,6 +2127,7 @@ TRANSLATIONS = {
         "filter_pick_max": "chọn tối đa 3",
         "filter_group_none": "Tắt filter trong nhóm này",
         # Player errors / recovery
+        "voice_connect_timeout": "❌ Kết nối kênh thoại Discord hết thời gian chờ. Vui lòng thử lại sau.",
         "player_err_voice": "❌ Bot bị **mất kết nối voice**. Hãy vào lại kênh thoại rồi dùng `/play` để tiếp tục.",
         "player_err_generic": "⚠️ Không phát được bài này (`{err}`). Đang chuyển sang bài tiếp theo.",
         "player_err_timeout": "⏱️ Tải bài quá lâu nên đã bỏ qua. Có thể YouTube đang giới hạn tốc độ, thử lại sau ít phút.",
@@ -2279,6 +2191,7 @@ TRANSLATIONS = {
         "filter_pick_max": "pick up to 3",
         "filter_group_none": "Turn off filters in this group",
         # Player errors / recovery
+        "voice_connect_timeout": "❌ The Discord voice connection timed out. Please try again later.",
         "player_err_voice": "❌ The bot **lost its voice connection**. Rejoin the voice channel, then use `/play` to continue.",
         "player_err_generic": "⚠️ Could not play this track (`{err}`). Moving on to the next one.",
         "player_err_timeout": "⏱️ Loading this track took too long, so it was skipped. YouTube may be rate-limiting; try again in a few minutes.",
@@ -4840,6 +4753,26 @@ def _probe_stream_url(url: str, headers: Optional[Dict[str, str]] = None,
         return None
 
 
+async def _cached_stream_usable(stream_url: str, info: dict) -> bool:
+    parsed = urlsplit(stream_url)
+    host = (parsed.hostname or "").lower()
+    if host != "googlevideo.com" and not host.endswith(".googlevideo.com"):
+        return True
+    expiry = parse_qs(parsed.query).get("expire")
+    if expiry:
+        try:
+            if int(expiry[0]) <= time.time() + 10:
+                return False
+        except ValueError:
+            return False
+    if not _env_bool("YTDLP_PROBE_STREAM", True):
+        return True
+    status = await asyncio.to_thread(
+        _probe_stream_url, stream_url, info.get("http_headers"), _env_float("YTDLP_PROBE_TIMEOUT", 6.0)
+    )
+    return status not in (401, 403, 404, 410)
+
+
 async def ytdlp_get_stream_url(webpage_url: str) -> Tuple[str, dict]:
     """Always re-extract a fresh direct stream URL (YouTube signed URLs expire).
 
@@ -4868,7 +4801,10 @@ async def ytdlp_get_stream_url(webpage_url: str) -> Tuple[str, dict]:
     async with lock:
         cached = _cache_get(_ytdlp_stream_cache, cache_key)
         if cached is not None:
-            return cached
+            if await _cached_stream_usable(*cached):
+                return cached
+            _ytdlp_stream_cache.pop(cache_key, None)
+            log.info("Refreshing expired or rejected Google Video stream URL")
         # Checked after the cache read on purpose: a URL we already resolved costs YouTube
         # nothing, so an open breaker must not block a replay of a cached stream.
         ytdlp_breaker.check()
@@ -5041,7 +4977,9 @@ async def ytdlp_get_stream_url(webpage_url: str) -> Tuple[str, dict]:
                     pass
 
         def _blocking() -> Tuple[str, dict]:
-            have_cookies = bool(_resolve_cookie_path())
+            have_cookies = bool((YTDLP_COOKIES_FILE or "").strip()) and (
+                bool(_resolve_cookie_path()) or _cookiefile_is_probably_valid(COOKIE_BACKUP_FILE)
+            )
 
             # Attempt 1: let yt-dlp pick the client ladder for the auth state we are in.
             try:
@@ -5101,7 +5039,8 @@ async def ytdlp_get_stream_url(webpage_url: str) -> Tuple[str, dict]:
 
         try:
             result = await _ytdlp_with_backoff(_run_once, tries=YTDLP_429_TRIES, base_delay=YTDLP_429_BASE_DELAY)
-            _cache_set(_ytdlp_stream_cache, cache_key, result, ttl=YTDLP_STREAM_CACHE_TTL)
+            if YTDLP_STREAM_CACHE_TTL > 0:
+                _cache_set(_ytdlp_stream_cache, cache_key, result, ttl=YTDLP_STREAM_CACHE_TTL)
         except asyncio.CancelledError:
             raise
         except YtdlpExtractionError as e:
@@ -8301,6 +8240,18 @@ async def ensure_in_voice(interaction: discord.Interaction) -> Optional[discord.
     return interaction.user.voice.channel
 
 
+async def connect_for_playback(
+    interaction: discord.Interaction, state: MusicState, channel: discord.VoiceChannel
+) -> bool:
+    try:
+        await state.connect(channel)
+    except asyncio.TimeoutError:
+        log.warning("Discord voice connection timed out for channel=%s", channel.id)
+        await interaction.followup.send(tr(channel.guild.id, "voice_connect_timeout"), ephemeral=True)
+        return False
+    return True
+
+
 async def ensure_same_voice(interaction: discord.Interaction, state: MusicState) -> bool:
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         return False
@@ -8871,7 +8822,8 @@ class SearchPickView(discord.ui.View):
         vc_ch = await ensure_in_voice(interaction)
         if not vc_ch:
             return
-        await st.connect(vc_ch)
+        if not await connect_for_playback(interaction, st, vc_ch):
+            return
         st.last_text_channel_id = interaction.channel_id
         st.ensure_player()
 
