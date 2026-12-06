@@ -1105,7 +1105,7 @@ def _sanitize_play_query(query: Optional[str]) -> str:
 _PLAY_AC_RESULT_CACHE: Dict[str, Tuple[float, List[dict]]] = {}
 PLAY_AC_RESULT_TTL = _env_float("PLAY_AC_RESULT_TTL", 600.0)
 PLAY_AC_SEARCH_LIMIT = max(5, min(20, _env_int("PLAY_AC_SEARCH_LIMIT", 15)))  # 1 request YouTube (~20/page)
-YT_SUGGEST_URL = "https://suggestqueries-clients6.youtube.com/complete/search"
+YT_SUGGEST_URL = "https://suggestqueries.google.com/complete/search"
 
 
 def _play_ac_cache_get(norm_q: str) -> Optional[List[dict]]:
@@ -1132,16 +1132,13 @@ def _play_ac_cache_put(norm_q: str, entries: List[dict]) -> None:
 async def _yt_suggest(q: str, timeout: float = 0.9) -> List[str]:
     """Gợi ý từ khoá của YouTube (~100-300ms, không cần cookie/yt-dlp)."""
     try:
-        params = {"client": "youtube", "ds": "yt", "hl": "vi", "gl": "VN", "q": q}
+        params = {"client": "firefox", "ds": "yt", "hl": "vi", "gl": "VN", "q": q}
         async with aiohttp.ClientSession(trust_env=True) as session:
             async with session.get(YT_SUGGEST_URL, params=params,
                                    timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
                 if resp.status != 200:
                     return []
-                text = await resp.text()
-        # Trả về dạng JSONP: window.google.ac.h([...]) -> lấy phần trong ngoặc
-        m = re.search(r"\((.*)\)\s*$", text, re.S)
-        data = json.loads(m.group(1) if m else text)
+                data = await resp.json(content_type=None, encoding="utf-8")
         out: List[str] = []
         for item in (data[1] if isinstance(data, list) and len(data) > 1 else []):
             sug = item[0] if isinstance(item, list) and item else item
@@ -1158,13 +1155,11 @@ async def play_autocomplete(
 ) -> List[app_commands.Choice[str]]:
     """Return video matches or keyword suggestions within Discord's response window."""
 
-    cur = (current or "").strip()
-    if not cur or len(cur) < AUTOCOMPLETE_MIN_CHARS:
+    raw = _normalize_url(current or "")
+    if _is_probably_url(raw) or re.fullmatch(r"[A-Za-z0-9_-]{11}", raw):
         return []
-
-    qn = _normalize_url(cur)
-    # Nếu user dán URL hoặc ID thì để /play xử lý, không cần autocomplete
-    if _is_probably_url(qn) or re.fullmatch(r"[A-Za-z0-9_-]{11}", qn):
+    cur = _sanitize_play_query(raw)
+    if len(cur) < AUTOCOMPLETE_MIN_CHARS:
         return []
 
     requester_id = interaction.user.id if interaction.user else None
@@ -1177,7 +1172,7 @@ async def play_autocomplete(
     budget = min(AUTOCOMPLETE_TIMEOUT, 2.0 - max(0.0, age))
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         qv = cur[:100]
-        return [app_commands.Choice(name=f"🔎 yt-dlp: {cur}"[:100], value=qv)]
+        return [app_commands.Choice(name=qv, value=qv)]
 
     norm_q = _norm_text(cur)
 
@@ -1254,7 +1249,14 @@ async def play_autocomplete(
         except (TypeError, ValueError, AttributeError):
             continue
 
-    # --- Rank nhẹ để khớp query tốt hơn (vẫn là kết quả yt-dlp) ---
+    if not tracks:
+        tracks = [
+            Track(id=match.id, title=match.title, webpage_url=match.webpage_url,
+                  duration=match.duration, thumbnail=match.thumbnail, requester_id=requester_id)
+            for match in cache_search(cur, limit=10)
+        ]
+
+    # Rank video matches by title.
     qn_title = _norm_text(cur)
 
     def _score(t: Track) -> float:
@@ -1314,18 +1316,18 @@ async def play_autocomplete(
             break
 
     if not out:
-        qv = cur.replace("\n", " ")[:100]
-        out.append(app_commands.Choice(name=f"🔎 {cur}"[:100], value=qv))
+        qv = cur[:100]
+        out.append(app_commands.Choice(name=qv, value=qv))
         seen.add(qv.casefold())
-        for suggestion in suggestions:
-            value = suggestion.strip()[:100]
-            if not value or value.casefold() in seen:
-                continue
-            seen.add(value.casefold())
-            name = value if cur.casefold() in value.casefold() else f"{cur} ▸ {value}"
-            out.append(app_commands.Choice(name=f"🔎 {name}"[:100], value=value))
-            if len(out) >= 25:
-                break
+    for suggestion in suggestions:
+        value = suggestion.strip()[:100]
+        if not value or value.casefold() in seen:
+            continue
+        if len(out) == 25:
+            break
+        seen.add(value.casefold())
+        name = value if cur.casefold() in value.casefold() else f"{cur} ▸ {value}"
+        out.append(app_commands.Choice(name=name[:100], value=value))
 
     return out
 
