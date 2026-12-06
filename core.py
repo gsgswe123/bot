@@ -1449,15 +1449,9 @@ BASE_AUDIO_CHAIN_CINEMATIC = ",".join([
     # +28% on the side signal only; the mid (vocals, bass, kick) is untouched at mlev=1, so
     # this widens without hollowing out the centre or breaking mono compatibility.
     "stereotools=mlev=1:slev=1.28",
-    # Loudness matching, tuned to lift more than transparent does without pumping:
-    #   framelen=400 / gausssize=31 -> 12.4 s window, same smoothing as transparent, slightly
-    #                   finer grain. Costs no startup latency (measured +0.020 s, identical to
-    #                   bypass -- the lookahead does not delay the first sample).
-    #   maxgain=7    -> up to +17 dB for badly mastered uploads, vs transparent's +12.
-    #   targetrms=0  -> peak-based. targetrms=0.15 (what `hq` used) measured -6.05 dB and is
-    #                   exactly the setting that makes everything sound equally flat.
-    #   peak=0.92    -> paired with the limiter below to land on -1.00 dBFS true peak.
-    "dynaudnorm=framelen=400:gausssize=31:peak=0.92:maxgain=7:targetrms=0:coupling=1",
+    # dynaudnorm buffers gausssize * framelen before emitting audio on a live input.
+    # A five-frame window keeps peak normalization while limiting that buffer to two seconds.
+    "dynaudnorm=framelen=400:gausssize=5:peak=0.92:maxgain=7:targetrms=0:coupling=1",
 ])
 
 # alimiter's `level` option defaults to ENABLED, which normalizes the output back up to
@@ -6640,13 +6634,19 @@ class MusicState:
             if not vc or not vc.is_connected():
                 raise RuntimeError("Not connected")
 
+            member = self.guild.me
+            voice_state = member.voice if member else None
+            if voice_state and voice_state.channel == vc.channel and (voice_state.mute or voice_state.suppress):
+                raise RuntimeError("Discord has muted the bot or the bot is in the Stage audience")
+
             # Decide audio input: cache (fast) -> stream (fallback)
             audio_input: Optional[str] = None
             cache_entry: Optional[dict] = None
             # Headers for the remote branch only; a cache hit is a local file.
             stream_headers: Optional[Dict[str, str]] = None
 
-            if audio_cache:
+            # Retry with the stream if the previous attempt failed to start from disk.
+            if audio_cache and self._play_failures == 0:
                 try:
                     cache_entry = await audio_cache.get(track.webpage_url)
                     if cache_entry:
@@ -6783,6 +6783,8 @@ class MusicState:
             pid = playback_id if playback_id is not None else self._invalidate_playback()
 
             def _after(err: Optional[Exception]) -> None:
+                # PCMVolumeTransformer does not expose the wrapped FFmpeg process error.
+                err = err or getattr(source.original, "_current_error", None)
                 # Runs on the AudioPlayer *thread*, so nothing here may touch loop state
                 # directly. The id comparison is deferred into the loop callback together with
                 # the set(), which makes check-and-set atomic with respect to
@@ -6846,9 +6848,22 @@ class MusicState:
                     pass
                 raise RuntimeError("Not connected")
 
-            # Audio is live. Counted here rather than at queue time so the number means "tracks
-            # the listeners actually heard", and the voice-drop counter is cleared because the
-            # connection has just proved itself.
+            # VoiceClient.play() only starts a thread. Confirm it has handed off a frame
+            # before announcing playback or counting a track as started.
+            deadline = time.monotonic() + 25.0
+            try:
+                while not self._frames_played():
+                    if self._next_event.is_set():
+                        raise RuntimeError("Audio ended before the Discord voice player processed a frame")
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("The Discord voice player produced no audio frames within 25 seconds")
+                    await asyncio.sleep(0.05)
+            except (RuntimeError, asyncio.CancelledError):
+                if pid == self._playback_id:
+                    self._invalidate_playback()
+                    self._kill_audio()
+                raise
+            log.info("Audio started guild=%s source=%s", self.guild.id, "HTTP" if is_remote else "local")
             metrics.bump("tracks_played")
             self.note_voice_healthy()
 
@@ -7570,7 +7585,7 @@ class MusicState:
             await self._fail_current(exc)
             return
 
-        # _play() guarantees audio is running when it returns without raising.
+        # _play() returns after the first audio frame is handed to the voice client.
         self._play_failures = 0
         self._set_state(PlayerLoopState.PLAYING, reason="audio started")
 
