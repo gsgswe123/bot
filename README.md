@@ -40,6 +40,12 @@ Never commit `.env`, `cookies.txt`, or the generated `data/` directory. If a tok
 - FFmpeg DSP pipelines and filters, Opus tuning, local LRU audio cache, and next-track prefetch.
 - Persistent control panel, per-guild state, metrics, shutdown snapshots, and voice/playback recovery.
 
+## Choose YouTube videos with /play
+
+- Start typing a song name to see video suggestions from YouTube when they arrive within Discord's autocomplete window.
+- Submit a song name to get a private list of live YouTube results. The bot waits up to ten seconds for YouTube. Choose a video to queue it.
+- Paste a video or playlist URL to queue it directly. Set `choose:false` to keep the previous behavior of playing the first match for a song name.
+
 ## Documentation
 
 - [Codebase map and runtime architecture](docs/CODEBASE.md)

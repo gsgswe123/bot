@@ -5249,7 +5249,7 @@ def _search_cache_set(key: str, tracks: List[Track]) -> None:
 
 
 async def ytdlp_search_flat(
-    query: str, *, limit: int = 10, engine: str = "yt", quick: bool = False
+    query: str, *, limit: int = 10, engine: str = "yt", quick: bool = False, strict: bool = False
 ) -> List[dict]:
     """Fast keyword search using yt-dlp with extract_flat to reduce requests."""
     q = query.strip()
@@ -5294,11 +5294,8 @@ async def ytdlp_search_flat(
             opts["skip_download"] = True
             opts["quiet"] = True
             opts["no_warnings"] = True
-            # Search is a best-effort list: one malformed entry should not void the whole
-            # result set. search_tracks() treats an empty list and an exception identically
-            # (both trigger the SoundCloud fallback), and the custom logger still records
-            # the real error text.
-            opts["ignoreerrors"] = True
+            # Pickers report network errors separately from an empty result list.
+            opts["ignoreerrors"] = not strict
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(search_q, download=False)
             if not info:
@@ -8907,52 +8904,64 @@ class QueueView(discord.ui.View):
 
 
 class SearchPickView(discord.ui.View):
-    def __init__(self, picks: List[Track], *, guild_id: int, user_id: int):
+    def __init__(
+        self, picks: List[Track], *, guild_id: int, user_id: int,
+        labels: Optional[List[str]] = None, play_next: bool = False,
+    ):
         super().__init__(timeout=60)
         self.picks = picks
         self.guild_id = guild_id
         self.user_id = user_id
+        self.play_next = play_next
+        self._selection_lock = asyncio.Lock()
 
-        opts = []
-        for i, t in enumerate(picks[:25]):
-            label = (t.title[:95] + "…") if len(t.title) > 95 else t.title
-            desc = f"{fmt_duration_mmss(t.duration)}"
-            opts.append(discord.SelectOption(label=label, value=str(i), description=desc))
-
+        opts = [
+            discord.SelectOption(
+                label=labels[i] if labels else t.title[:100],
+                value=str(i),
+                description=None if labels else fmt_duration_mmss(t.duration),
+            )
+            for i, t in enumerate(picks[:25])
+        ]
         self.select = discord.ui.Select(
-            placeholder="Chọn bài (top kết quả)",
-            min_values=1,
-            max_values=1,
+            placeholder="Chọn một video YouTube để phát",
             options=opts,
         )
         self.select.callback = self._on_select  # type: ignore
         self.add_item(self.select)
 
     async def _on_select(self, interaction: discord.Interaction):
-        await interaction.response.defer(ephemeral=True)
-        if not interaction.guild:
+        if not interaction.guild or interaction.guild.id != self.guild_id or interaction.user.id != self.user_id:
+            await interaction.response.send_message("❌ Danh sách này không phải của bạn.", ephemeral=True)
             return
-        if interaction.user.id != self.user_id:
-            await interaction.followup.send("❌ Panel này không phải của bạn.", ephemeral=True)
-            return
-        idx = int(self.select.values[0])
-        bot: UltimateMusicBot = interaction.client  # type: ignore
-        st = bot.music.state(interaction.guild)
+        track = self.picks[int(self.select.values[0])]
+        await interaction.response.defer()
+        async with self._selection_lock:
+            if self.is_finished():
+                return
+            vc_ch = await ensure_in_voice(interaction)
+            if not vc_ch:
+                return
+            st = interaction.client.music.state(interaction.guild)
+            if not await connect_for_playback(interaction, st, vc_ch):
+                return
+            st.last_text_channel_id = interaction.channel_id
+            st.ensure_player()
+            if self.play_next:
+                st.queue.appendleft(track)
+            else:
+                st.queue.append(track)
+            st.wake()
+            self.stop()
 
-        vc_ch = await ensure_in_voice(interaction)
-        if not vc_ch:
-            return
-        if not await connect_for_playback(interaction, st, vc_ch):
-            return
-        st.last_text_channel_id = interaction.channel_id
-        st.ensure_player()
-
-        track = self.picks[idx]
-        st.queue.append(track)
-        st.wake()  # appending to a deque is invisible to the loop; this is what starts playback
-        await st.update_panel_message()
-        await interaction.followup.send(tr(interaction.guild.id, "queued", title=track.title), ephemeral=True)
-        self.stop()
+        try:
+            await interaction.edit_original_response(view=None)
+        except discord.HTTPException:
+            log.debug("Could not remove consumed search picker", exc_info=True)
+        await interaction.followup.send(
+            tr(interaction.guild.id, "queued", title=track.title), ephemeral=True,
+        )
+        await st._safe_panel_update()
 
 
 # -------------------------
