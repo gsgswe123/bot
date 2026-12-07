@@ -134,7 +134,7 @@ async def test_search_shows_live_youtube_picker_without_autocomplete(monkeypatch
     await handlers.search.callback(interaction, "sóng gió")
 
     interaction.response.defer.assert_awaited_once_with(ephemeral=True)
-    search.assert_awaited_once_with("sóng gió", limit=20, engine="yt")
+    search.assert_awaited_once_with("sóng gió", limit=20, engine="yt", strict=True)
     view = interaction.followup.send.await_args.kwargs["view"]
     assert [track.webpage_url for track in view.picks] == ["https://youtu.be/j8U06veqxdU"]
 
@@ -258,3 +258,163 @@ async def test_play_autocomplete_prioritizes_requested_version_and_preserves_met
     assert choices[0].name.startswith("song gio acoustic ▸ Sóng Gió")
     assert choices[0].name.endswith("… · Studio · 🔴 LIVE")
     assert len(choices[0].name) <= 100
+
+
+@pytest.mark.asyncio
+async def test_play_submitted_keyword_waits_for_live_video_choices(monkeypatch, tmp_path):
+    import asyncio
+
+    monkeypatch.setenv("MUSICBOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("YTDLP_COOKIES_FILE", "")
+    import command_handlers as handlers
+
+    guild = SimpleNamespace(id=789)
+    response = SimpleNamespace(defer=AsyncMock())
+    followup = SimpleNamespace(send=AsyncMock())
+    interaction = SimpleNamespace(
+        guild=guild, user=SimpleNamespace(id=456), response=response, followup=followup,
+    )
+    entered_search = asyncio.Event()
+    finish_search = asyncio.Event()
+
+    async def find_videos(*args, **kwargs):
+        response.defer.assert_awaited_once_with(ephemeral=True)
+        entered_search.set()
+        await finish_search.wait()
+        return [
+            {"id": "j8U06veqxdU", "title": "Sóng Gió", "channel": "JACK",
+             "duration": 351, "url": "https://youtu.be/j8U06veqxdU"},
+        ]
+
+    lookup = AsyncMock(side_effect=find_videos)
+    wait_for = AsyncMock(wraps=asyncio.wait_for)
+    bot_state = Mock()
+    monkeypatch.setattr(handlers, "asyncio", SimpleNamespace(wait_for=wait_for, TimeoutError=asyncio.TimeoutError))
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", lookup)
+    monkeypatch.setattr(handlers, "bot", SimpleNamespace(music=SimpleNamespace(state=bot_state)))
+    command = asyncio.create_task(handlers.play.callback(interaction, "sóng gió", next=True))
+    try:
+        await asyncio.wait_for(entered_search.wait(), timeout=1)
+        followup.send.assert_not_awaited()
+    finally:
+        finish_search.set()
+        await command
+
+    lookup.assert_awaited_once_with("sóng gió", limit=20, engine="yt", strict=True)
+    assert wait_for.await_args.kwargs["timeout"] == 10
+    bot_state.assert_not_called()
+    view = followup.send.await_args.kwargs["view"]
+    assert view.picks[0].webpage_url == "https://youtu.be/j8U06veqxdU"
+    assert view.select.options[0].label == "Sóng Gió · JACK · 05:51"
+    assert view.play_next
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error,message", [
+    (TimeoutError(), "10 giây"),
+    (RuntimeError("network is down"), "chưa kết nối được"),
+    (None, "không trả về video"),
+])
+async def test_play_reports_search_outcome(monkeypatch, error, message):
+    import command_handlers as handlers
+
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", AsyncMock(return_value=[], side_effect=error))
+    interaction = SimpleNamespace(
+        guild=SimpleNamespace(id=789), user=SimpleNamespace(id=456),
+        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+    await handlers.play.callback(interaction, "sóng gió")
+
+    assert message in interaction.followup.send.await_args.args[0]
+    assert interaction.followup.send.await_args.kwargs == {"ephemeral": True}
+
+
+@pytest.mark.asyncio
+async def test_play_picker_can_queue_next_only_once(monkeypatch):
+    import asyncio
+    from collections import deque
+
+    import core
+
+    track = core.Track("j8U06veqxdU", "Sóng Gió", "https://youtu.be/j8U06veqxdU")
+    view = core.SearchPickView([track], guild_id=789, user_id=456, play_next=True)
+    view.select._values = ["0"]
+    in_connect = asyncio.Event()
+    finish_connect = asyncio.Event()
+
+    async def connect(*args):
+        in_connect.set()
+        await finish_connect.wait()
+        return True
+
+    voice_connect = AsyncMock(side_effect=connect)
+    monkeypatch.setattr(core, "connect_for_playback", voice_connect)
+    monkeypatch.setattr(core, "ensure_in_voice", AsyncMock(return_value=Mock()))
+    existing = Mock()
+    state = SimpleNamespace(
+        queue=deque([existing]), ensure_player=Mock(), wake=Mock(),
+        _safe_panel_update=AsyncMock(),
+    )
+
+    def selection():
+        return SimpleNamespace(
+            guild=SimpleNamespace(id=789), user=SimpleNamespace(id=456), channel_id=12,
+            response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()),
+            client=SimpleNamespace(music=SimpleNamespace(state=Mock(return_value=state))),
+            edit_original_response=AsyncMock(),
+        )
+
+    first = selection()
+    first_click = asyncio.create_task(view._on_select(first))
+    try:
+        await asyncio.wait_for(in_connect.wait(), timeout=1)
+        second_click = asyncio.create_task(view._on_select(selection()))
+        await asyncio.sleep(0)
+    finally:
+        finish_connect.set()
+        await first_click
+    await second_click
+
+    assert list(state.queue) == [track, existing]
+    voice_connect.assert_awaited_once()
+    state.wake.assert_called_once()
+    first.edit_original_response.assert_awaited_once_with(view=None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query,choose", [
+    ("https://youtu.be/j8U06veqxdU", True),
+    ("sóng gió", False),
+])
+async def test_play_can_still_queue_directly(monkeypatch, query, choose):
+    from collections import deque
+
+    import command_handlers as handlers
+
+    url = "https://youtu.be/j8U06veqxdU"
+    guild = SimpleNamespace(id=789)
+    state = SimpleNamespace(queue=deque(), ensure_player=Mock(), wake=Mock(), update_panel_message=AsyncMock())
+    picker = AsyncMock()
+    monkeypatch.setattr(handlers, "bot", SimpleNamespace(music=SimpleNamespace(state=Mock(return_value=state))))
+    monkeypatch.setattr(handlers, "ensure_in_voice", AsyncMock(return_value=Mock()))
+    monkeypatch.setattr(handlers, "connect_for_playback", AsyncMock(return_value=True))
+    monkeypatch.setattr(handlers, "cache_put_track", Mock())
+    monkeypatch.setattr(handlers, "_send_youtube_picker", picker)
+    monkeypatch.setattr(handlers, "ytdlp_extract", AsyncMock(return_value={
+        "id": "j8U06veqxdU", "title": "Sóng Gió", "webpage_url": url,
+    }))
+    monkeypatch.setattr(handlers, "search_tracks", AsyncMock(return_value=[
+        handlers.Track("j8U06veqxdU", "Sóng Gió", url),
+    ]))
+    interaction = SimpleNamespace(
+        guild=guild, user=SimpleNamespace(id=456), channel_id=12,
+        response=SimpleNamespace(defer=AsyncMock()), followup=SimpleNamespace(send=AsyncMock()),
+    )
+
+    await handlers.play.callback(interaction, query, choose=choose)
+
+    interaction.response.defer.assert_awaited_once_with(ephemeral=False)
+    picker.assert_not_awaited()
+    assert [track.webpage_url for track in state.queue] == [url]
+    state.wake.assert_called_once()

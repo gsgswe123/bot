@@ -942,11 +942,30 @@ async def panel(interaction: discord.Interaction):
     await interaction.followup.send(tr(interaction.guild.id, "panel_sent"), ephemeral=True)
 
 
-@bot.tree.command(name="play", description="🎵 Phát nhạc / thêm vào hàng đợi (YouTube/SoundCloud search hoặc URL)")
-@app_commands.describe(query="Từ khoá hoặc URL", next="Cho phát ngay sau bài hiện tại", limit="Nếu là playlist, giới hạn số bài")
-async def play(interaction: discord.Interaction, query: str, next: bool = False, limit: app_commands.Range[int, 1, 200] = 50):
-    await interaction.response.defer()
+@bot.tree.command(name="play", description="🎵 Phát từ URL hoặc tìm video YouTube để chọn")
+@app_commands.describe(
+    query="Từ khoá hoặc URL",
+    next="Cho phát ngay sau bài hiện tại",
+    limit="Nếu là playlist, giới hạn số bài",
+    choose="Hiện danh sách khi nhập từ khoá (mặc định bật)",
+)
+async def play(
+    interaction: discord.Interaction,
+    query: str,
+    next: bool = False,
+    limit: app_commands.Range[int, 1, 200] = 50,
+    choose: bool = True,
+):
+    q = _normalize_url(_sanitize_play_query(query))
+    show_picker = bool(q and choose and not _is_probably_url(q))
+    await interaction.response.defer(ephemeral=show_picker)
     if not interaction.guild:
+        return
+    if not q:
+        await interaction.followup.send("❌ Từ khoá trống.", ephemeral=True)
+        return
+    if show_picker:
+        await _send_youtube_picker(interaction, q, play_next=next)
         return
 
     st = bot.music.state(interaction.guild)
@@ -958,12 +977,6 @@ async def play(interaction: discord.Interaction, query: str, next: bool = False,
         return
     st.last_text_channel_id = interaction.channel_id
     st.ensure_player()
-
-    raw_query = _sanitize_play_query(query)
-    if not raw_query:
-        await interaction.followup.send("❌ Từ khoá trống.")
-        return
-    q = _normalize_url(raw_query)
 
     # Spotify URL -> convert to search
     if "open.spotify.com" in q:
@@ -1223,8 +1236,18 @@ async def play_autocomplete(
         log.debug("play autocomplete search failed: %s", exc)
         entries = []
 
+    results = _rank_youtube_videos(cur, entries, requester_id)
+    return [
+        app_commands.Choice(name=_play_choice_name(track, entry, cur), value=track.webpage_url)
+        for track, entry in results
+    ]
+
+
+def _rank_youtube_videos(
+    query: str, entries: List[dict], requester_id: Optional[int]
+) -> List[Tuple[Track, dict]]:
     results = _youtube_video_results(entries[:25], requester_id)
-    query_norm = _norm_text(cur)
+    query_norm = _norm_text(query)
     query_words = set(re.findall(r"\w+", query_norm))
     requested_versions = query_words & _PLAY_VERSIONS
 
@@ -1247,44 +1270,62 @@ async def play_autocomplete(
         )
 
     results.sort(key=relevance, reverse=True)
-    return [
-        app_commands.Choice(name=_play_choice_name(track, entry, cur), value=track.webpage_url)
-        for track, entry in results
-    ]
+    return results
+
+
+async def _send_youtube_picker(
+    interaction: discord.Interaction, query: str, *, play_next: bool = False, timeout: int = 10,
+) -> None:
+    if not query:
+        await interaction.followup.send("❌ Từ khoá trống.", ephemeral=True)
+        return
+    try:
+        entries = await asyncio.wait_for(
+            ytdlp_search_flat(query, limit=20, engine="yt", strict=True), timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        await interaction.followup.send(
+            f"⏱️ YouTube chưa trả kết quả trong {timeout} giây. Hãy thử lại hoặc dán link video vào `/play`.",
+            ephemeral=True,
+        )
+        return
+    except Exception as exc:
+        log.warning("Live YouTube search failed guild=%s: %s", interaction.guild.id, exc)
+        await interaction.followup.send(
+            "❌ Bot chưa kết nối được với tìm kiếm YouTube. Hãy thử lại hoặc dùng link video.",
+            ephemeral=True,
+        )
+        return
+
+    results = _rank_youtube_videos(query, entries, interaction.user.id)
+    if not results:
+        await interaction.followup.send("❌ YouTube không trả về video phù hợp.", ephemeral=True)
+        return
+
+    embed = discord.Embed(
+        title=tr(interaction.guild.id, "search_pick"),
+        description=f"YouTube · {discord.utils.escape_markdown(query)}",
+        color=discord.Color.blurple(),
+    )
+    await interaction.followup.send(
+        embed=embed,
+        view=SearchPickView(
+            [track for track, _ in results],
+            guild_id=interaction.guild.id,
+            user_id=interaction.user.id,
+            labels=[_play_choice_name(track, entry, "") for track, entry in results],
+            play_next=play_next,
+        ),
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(name="search", description="🔎 Tìm video trực tiếp trên YouTube rồi chọn bài")
 @app_commands.describe(query="Từ khoá")
 async def search(interaction: discord.Interaction, query: str):
     await interaction.response.defer(ephemeral=True)
-    if not interaction.guild:
-        return
-    q = _sanitize_play_query(query)
-    try:
-        entries = await asyncio.wait_for(ytdlp_search_flat(q, limit=20, engine="yt"), timeout=20)
-    except asyncio.TimeoutError:
-        await interaction.followup.send("⏱️ YouTube chưa trả kết quả tìm kiếm. Hãy thử lại.", ephemeral=True)
-        return
-    except Exception as exc:
-        log.warning("YouTube search failed guild=%s: %s", interaction.guild.id, exc)
-        await interaction.followup.send("❌ Không tìm được video từ YouTube.", ephemeral=True)
-        return
-
-    picks = [track for track, _ in _youtube_video_results(entries, interaction.user.id)]
-    if not picks:
-        await interaction.followup.send("❌ YouTube không trả về video phù hợp.", ephemeral=True)
-        return
-
-    embed = discord.Embed(title=tr(interaction.guild.id, "search_pick"), color=discord.Color.blurple())
-    lines = []
-    for i, t in enumerate(picks[:25], start=1):
-        lines.append(f"`{i}` • {t.title} • `{fmt_duration_mmss(t.duration)}`")
-    embed.description = "\n".join(lines)
-    await interaction.followup.send(
-        embed=embed,
-        view=SearchPickView(picks, guild_id=interaction.guild.id, user_id=interaction.user.id),
-        ephemeral=True,
-    )
+    if interaction.guild:
+        await _send_youtube_picker(interaction, _sanitize_play_query(query), timeout=20)
 
 
 @bot.tree.command(name="nowplaying", description="🎵 Xem bài đang phát")
