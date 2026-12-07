@@ -2126,6 +2126,7 @@ TRANSLATIONS = {
         "filter_group_none": "Tắt filter trong nhóm này",
         # Player errors / recovery
         "voice_connect_timeout": "❌ Kết nối kênh thoại Discord hết thời gian chờ. Vui lòng thử lại sau.",
+        "voice_encryption_failed": "Discord chưa thiết lập được mã hóa giọng nói. Thử lại bài bằng lệnh bên dưới.",
         "voice_output_muted": "🔇 Bot đang bị mute hoặc đang ở hàng khán giả của kênh sân khấu.",
         "voice_output_no_speak": "🔇 Bot thiếu quyền **Nói** trong kênh thoại.",
         "player_err_voice": "❌ Bot bị **mất kết nối voice**. Hãy vào lại kênh thoại rồi dùng `/play` để tiếp tục.",
@@ -2192,6 +2193,7 @@ TRANSLATIONS = {
         "filter_group_none": "Turn off filters in this group",
         # Player errors / recovery
         "voice_connect_timeout": "❌ The Discord voice connection timed out. Please try again later.",
+        "voice_encryption_failed": "Discord voice encryption could not start. Retry the track with the command below.",
         "voice_output_muted": "🔇 The bot is muted or in the Stage audience.",
         "voice_output_no_speak": "🔇 The bot lacks **Speak** permission in the voice channel.",
         "player_err_voice": "❌ The bot **lost its voice connection**. Rejoin the voice channel, then use `/play` to continue.",
@@ -5492,6 +5494,9 @@ def build_now_playing_embed(state: "MusicState") -> discord.Embed:
         e.add_field(name="Requested by", value=req, inline=True)
     else:
         e.add_field(name="Now Playing", value="(none)", inline=False)
+        if state.last_voice_failure:
+            track, message = state.last_voice_failure
+            e.add_field(name="Voice", value=f"{message}\n/play {track.webpage_url}"[:1024], inline=False)
 
     vc = state.voice()
     if vc and vc.channel:
@@ -5724,6 +5729,10 @@ class VoiceOutputBlocked(RuntimeError):
     """Playback requires a channel permission or voice-state change."""
 
 
+class VoiceEncryptionTimeout(VoiceOutputBlocked):
+    """Negotiated DAVE session did not become ready before playback."""
+
+
 class MusicState:
     def __init__(self, bot: commands.Bot, guild: discord.Guild):
         self.bot = bot
@@ -5785,6 +5794,7 @@ class MusicState:
         self._stall_frames: Optional[int] = None
         self._stall_since: float = time.monotonic()
         # Consecutive _play() failures for the current track, for retry/backoff accounting.
+        self.last_voice_failure: Optional[Tuple[Track, str]] = None
         self._play_failures: int = 0
         # Human-readable message for the pending failure, handed from _fail_current to
         # _state_failed (which is the only place allowed to announce it to the channel).
@@ -6011,6 +6021,7 @@ class MusicState:
         survive this clear nor sneak a set() in afterwards. Those were the two failure modes of
         the old bare `_next_event.clear()` at the top of each iteration.
         """
+        self._track_started_monotonic = None
         self._playback_id += 1
         self._next_event.clear()
         self._end_reason = None
@@ -6101,10 +6112,7 @@ class MusicState:
           the error never comes back**. Cues after that point fire early by the accumulated
           drift, which is precisely the "lyrics are not in sync" symptom. `loops` cannot drift
           this way: no frame, no increment.
-        * `_track_started_monotonic` is stamped before `vc.play()`, but ffmpeg needs 312-534 ms
-          (measured, see FFMPEG_THREADS) to produce its first frame. That was a *systematic*
-          third-of-a-second head start on every single track. `loops` starts at the first real
-          frame, so it disappears.
+        * Both clocks start reporting only after a song packet reaches the UDP socket.
         * Pause needs no bookkeeping: discord.py parks the player thread inside
           `self._resumed.wait()` without touching `loops`, so `_paused_total` and its
           accumulating rounding error are not in this path at all.
@@ -6120,7 +6128,7 @@ class MusicState:
         the receiving client's jitter buffer) that cannot be observed from this process.
         """
         vc = self.voice()
-        if not vc or not self.current:
+        if not vc or not self.current or self._track_started_monotonic is None:
             return None
 
         base_ms = int(self._seek_offset) * 1000
@@ -6590,7 +6598,7 @@ class MusicState:
                                     connection.dave_protocol_version)
                         self.mark_intentional_disconnect()
                         await vc.disconnect(force=True)
-                raise RuntimeError("Discord voice encryption did not become ready")
+                raise VoiceEncryptionTimeout("Discord voice encryption did not become ready")
             await asyncio.sleep(0.05)
         return connection
 
@@ -6719,7 +6727,7 @@ class MusicState:
             if not vc or not vc.is_connected():
                 raise RuntimeError("Not connected")
 
-            await self._ready_voice_connection(vc)
+            self._check_voice_output(vc)
 
             # Decide audio input: cache (fast) -> stream (fallback)
             audio_input: Optional[str] = None
@@ -6815,7 +6823,18 @@ class MusicState:
                         name=f"cache_bg:{self.guild.id}",
                     )
 
-            connection = await self._ready_voice_connection(vc)
+            # Keep the resolved local path or HTTP input across DAVE recovery.
+            channel = vc.channel
+            reconnected = False
+            try:
+                connection = await self._ready_voice_connection(vc)
+            except VoiceEncryptionTimeout:
+                try:
+                    vc = await self.connect(channel)
+                    reconnected = True
+                except (discord.DiscordException, OSError, asyncio.TimeoutError) as exc:
+                    raise VoiceEncryptionTimeout("Discord voice reconnect failed") from exc
+                connection = await self._ready_voice_connection(vc)
             packets_before_start = vc.audio_packets_sent
 
             # FFmpeg opts (seek/reconnect)
@@ -6855,7 +6874,7 @@ class MusicState:
             )
 
             self._seek_offset = int(seek or 0)
-            self._track_started_monotonic = time.monotonic()
+            self._track_started_monotonic = None
             self._paused_at_monotonic = None
             self._paused_total = 0.0
             # A new source means a new AudioPlayer, whose loops counter starts at 0. Clearing
@@ -6899,6 +6918,9 @@ class MusicState:
                 self._play_source(vc, source, _after)
                 started = True
             except Exception as e:
+                if reconnected:
+                    source.cleanup()
+                    raise VoiceOutputBlocked(tr(self.guild.id, "player_err_voice")) from e
                 # Voice may be in a weird state; attempt reconnect once
                 log.warning("play_source failed guild=%s: %r -- trying to reconnect", self.guild.id, e)
                 try:
@@ -6959,6 +6981,8 @@ class MusicState:
                     self._invalidate_playback()
                     self._kill_audio()
                 raise
+            self._track_started_monotonic = time.monotonic()
+            self.last_voice_failure = None
             log.info("Audio started guild=%s source=%s", self.guild.id, "HTTP" if is_remote else "local")
             metrics.bump("tracks_played")
             self.note_voice_healthy()
@@ -7979,6 +8003,9 @@ class MusicState:
         else:
             self._play_failures += 1
         self._play_error = self._describe_play_error(exc)
+        if isinstance(exc, VoiceOutputBlocked) and self.current:
+            self.last_voice_failure = (self.current, self._play_error)
+            self._play_error += f"\n/play {self.current.webpage_url}"
         self._set_state(PlayerLoopState.FAILED, reason=reason)
 
     def _describe_play_error(self, exc: Optional[BaseException]) -> str:
@@ -7991,6 +8018,8 @@ class MusicState:
             )
         # YtdlpExtractionError's message already carries the friendly, categorised hint built by
         # _ytdlp_user_hint_from_error.
+        if isinstance(exc, VoiceEncryptionTimeout):
+            return tr(self.guild.id, "voice_encryption_failed")
         if isinstance(exc, VoiceOutputBlocked):
             return str(exc)
         if isinstance(exc, YtdlpExtractionError):
@@ -8058,6 +8087,7 @@ class MusicState:
             self._set_state(PlayerLoopState.IDLE, reason="stop (already applied)")
             return
         self.queue.clear()
+        self.last_voice_failure = None
         self.current = None
         self._manual_replay = False
         self._manual_seek_to = None

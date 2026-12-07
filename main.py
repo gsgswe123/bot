@@ -7,6 +7,7 @@ import os, sys, time, asyncio, signal, atexit, logging, shutil
 from importlib.metadata import version
 from pathlib import Path
 from typing import Optional
+import subprocess
 import discord
 from discord.ext import commands, tasks
 from core import (
@@ -23,6 +24,18 @@ from core import (
 )
 
 class MusicCommandTree(discord.app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        data = interaction.data or {}
+        if data.get("name") == "play":
+            ids = self.client.play_command_ids
+            received = str(data.get("id"))
+            expected = ids.get(interaction.guild_id, ids.get(None))
+            logger = log.warning if expected and received != expected else log.debug
+            logger("Discord /play received interaction=%s type=%s bot=%s guild=%s command=%s expected=%s",
+                   interaction.id, interaction.type.name, interaction.application_id, interaction.guild_id,
+                   received, expected)
+        return True
+
     async def on_error(self, interaction: discord.Interaction, error: discord.app_commands.AppCommandError, /) -> None:
         cause = getattr(error, "original", error)
         if isinstance(cause, discord.HTTPException) and cause.code in (10062, 40060):
@@ -36,10 +49,19 @@ class UltimateMusicBot(commands.Bot):
     def __init__(self):
         super().__init__(command_prefix=[], intents=intents, tree_cls=MusicCommandTree)
         self.music = MusicManager(self)
+        self.play_command_ids = {}
         self.start_time = time.time()
         self._resume_restored: bool = False
 
     async def setup_hook(self) -> None:
+        try:
+            revision = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"], cwd=Path(__file__).resolve().parent,
+                stderr=subprocess.DEVNULL, timeout=2, text=True,
+            ).strip()
+        except (OSError, subprocess.SubprocessError):
+            revision = "unknown"
+        log.info("Bot revision=%s discord.py=%s", revision, discord.__version__)
         _install_shutdown_handlers()
         self.add_view(PersistentMusicView())
         await self._load_cogs()
@@ -61,6 +83,8 @@ class UltimateMusicBot(commands.Bot):
             log.exception("Discord slash command sync failed (scope=%s)", scope)
             return
         play = next((command for command in synced if command.name == "play"), None)
+        if play:
+            self.play_command_ids[guild.id if guild else None] = str(play.id)
         options = {option.name: option for option in play.options} if play else {}
         if getattr(options.get("query"), "autocomplete", False) and "choose" in options:
             log.info("Discord /play synced (scope=%s, command=%s, autocomplete enabled, choose available)",

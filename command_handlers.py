@@ -1178,7 +1178,6 @@ def _play_choice_name(track: Track, entry: dict, query: str) -> str:
     return prefix + title + suffix
 
 
-@play.autocomplete("query")
 async def play_autocomplete(
     interaction: discord.Interaction, current: str
 ) -> List[app_commands.Choice[str]]:
@@ -1200,14 +1199,17 @@ async def play_autocomplete(
     age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
     # Reserve at least 0.9s for Discord's HTTP callback on a slow connection.
     budget = min(AUTOCOMPLETE_TIMEOUT, 2.1 - max(0.0, age))
+    # Discord limits choice values to 100 characters. Preserve longer typed queries for Enter.
+    fallback = [app_commands.Choice(name=f"Tìm trên YouTube · {cur}"[:100], value=cur)] if len(cur) <= 100 else []
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
-        return []
+        return fallback
 
     async def _fetch() -> List[dict]:
         # Debounce prefixes. A full phrase can go straight to YouTube.
         delay = PLAY_AUTOCOMPLETE_DEBOUNCE_SEC if " " not in cur and len(cur) < 12 else 0
         if delay > 0:
             await asyncio.sleep(min(delay, budget / 4))
+        log.debug("YouTube autocomplete search started interaction=%s", getattr(interaction, "id", None))
         return await ytdlp_search_flat(
             cur, limit=PLAY_AC_SEARCH_LIMIT, engine="yt", quick=True,
         )
@@ -1234,7 +1236,7 @@ async def play_autocomplete(
         done, _ = await asyncio.wait({task}, timeout=budget)
         if not done:
             log.debug("YouTube autocomplete exceeded Discord response budget (guild=%s)", gid)
-            return []
+            return fallback
         entries = task.result()
     except asyncio.CancelledError:
         if not task.cancelled():
@@ -1253,7 +1255,25 @@ async def play_autocomplete(
     return [
         app_commands.Choice(name=_play_choice_name(track, entry, cur), value=track.webpage_url)
         for track, entry in results
-    ]
+    ] or fallback
+
+
+@play.autocomplete("query")
+async def _respond_play_autocomplete(interaction: discord.Interaction, current: str):
+    started = time.monotonic()
+    choices = await play_autocomplete(interaction, current)
+    elapsed = time.monotonic() - started
+    iid = getattr(interaction, "id", None)
+    videos = sum(choice.value.startswith("https://") for choice in choices)
+    log.debug("Autocomplete results interaction=%s videos=%s search_ms=%.0f", iid, videos, elapsed * 1000)
+    try:
+        await interaction.response.autocomplete(choices)
+    except discord.HTTPException as exc:
+        log.warning("Autocomplete response failed interaction=%s status=%s code=%s elapsed_ms=%.0f",
+                    iid, exc.status, exc.code, (time.monotonic() - started) * 1000)
+        raise
+    log.debug("Autocomplete response sent interaction=%s elapsed_ms=%.0f", iid, (time.monotonic() - started) * 1000)
+    return choices
 
 
 def _rank_youtube_videos(

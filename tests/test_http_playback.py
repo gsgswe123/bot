@@ -51,7 +51,7 @@ def test_remote_opus_produces_pcm(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("scenario", ["audio", "broken-cache", "udp-rejected"])
+@pytest.mark.parametrize("scenario", ["audio", "broken-cache", "udp-rejected", "dave-recovered", "dave-failed"])
 async def test_cached_track_waits_for_an_audio_packet(monkeypatch, tmp_path, scenario):
     ffmpeg = shutil.which("ffmpeg")
     if ffmpeg is None:
@@ -91,6 +91,7 @@ async def test_cached_track_waits_for_an_audio_packet(monkeypatch, tmp_path, sce
 
     vc = SimpleNamespace(
         _player=None,
+        channel=SimpleNamespace(id=123),
         audio_packets_sent=0,
         _connection=connection,
         is_connected=lambda: True,
@@ -101,6 +102,11 @@ async def test_cached_track_waits_for_an_audio_packet(monkeypatch, tmp_path, sce
     guild = SimpleNamespace(id=1, me=None, voice_client=vc)
     vc.stop = lambda: vc._player.stop()
     state = core.MusicState(vc.client, guild)
+    if scenario.startswith("dave-"):
+        failure = core.VoiceEncryptionTimeout("Discord voice encryption did not become ready")
+        after_reconnect = connection if scenario == "dave-recovered" else failure
+        monkeypatch.setattr(state, "_ready_voice_connection", AsyncMock(side_effect=[failure, after_reconnect]))
+        monkeypatch.setattr(state, "connect", AsyncMock(return_value=vc))
     monkeypatch.setattr(state, "_prefetch_lyrics", Mock())
     publish = asyncio.Event()
 
@@ -116,7 +122,16 @@ async def test_cached_track_waits_for_an_audio_packet(monkeypatch, tmp_path, sce
 
     monkeypatch.setattr(state, "_play_source", play_source)
     try:
-        if scenario == "audio":
+        if scenario == "dave-failed":
+            state.current = track
+            with pytest.raises(core.VoiceEncryptionTimeout) as error:
+                await state._play(track)
+            await state._fail_current(error.value)
+            assert state.last_voice_failure[0] is track
+            assert track.webpage_url in state._play_error
+            assert state._play_failures > core.PLAYER_PLAY_RETRIES
+            assert not publish.is_set()
+        elif scenario in ("audio", "dave-recovered"):
             await asyncio.wait_for(state._play(track), timeout=5)
             await asyncio.wait_for(publish.wait(), timeout=1)
             assert any(any(frame) for frame in frames)
@@ -126,6 +141,9 @@ async def test_cached_track_waits_for_an_audio_packet(monkeypatch, tmp_path, sce
                 await asyncio.wait_for(state._play(track), timeout=5)
             assert bool(frames) is (scenario == "udp-rejected")
             assert not publish.is_set()
+        if scenario.startswith("dave-"):
+            state.connect.assert_awaited_once_with(vc.channel)
+            core.audio_cache.get.assert_awaited_once_with(track.webpage_url)
     finally:
         if vc._player:
             vc.stop()
