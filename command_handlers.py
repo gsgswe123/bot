@@ -1130,7 +1130,7 @@ async def play_autocomplete(
     """Return selectable YouTube videos within Discord's response window."""
 
     raw = _normalize_url(current or "")
-    if _is_probably_url(raw) or re.fullmatch(r"[A-Za-z0-9_-]{11}", raw):
+    if _is_probably_url(raw):
         return []
     cur = _sanitize_play_query(raw)
     if len(cur) < AUTOCOMPLETE_MIN_CHARS:
@@ -1147,16 +1147,14 @@ async def play_autocomplete(
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         return []
 
-    async def _debounced_fetch(q: str) -> List[dict]:
-        # Debounce nhỏ để coalesce nhiều phím gõ thành 1 lần search
-        d = PLAY_AUTOCOMPLETE_DEBOUNCE_SEC
-        # Query càng dài thì càng "chắc" -> giảm delay
-        if len(q) >= 12 or (" " in q and len(q) >= 6):
-            d = min(d, 0.08)
-        if d > 0:
-            await asyncio.sleep(d)
-        # <=20 kết quả = đúng 1 request tới YouTube. 25 buộc yt-dlp tải trang 2 -> hay quá 3s.
-        return await ytdlp_search_flat(q, limit=PLAY_AC_SEARCH_LIMIT, engine="yt", quick=True)
+    async def _fetch() -> List[dict]:
+        # Debounce prefixes. A full phrase can go straight to YouTube.
+        delay = PLAY_AUTOCOMPLETE_DEBOUNCE_SEC if " " not in cur and len(cur) < 12 else 0
+        if delay > 0:
+            await asyncio.sleep(min(delay, budget / 4))
+        return await ytdlp_search_flat(
+            cur, limit=PLAY_AC_SEARCH_LIMIT, engine="yt", quick=True,
+        )
 
     previous = _play_ac_tasks.get(state_key)
     if previous and previous[0] == cur and not previous[1].done():
@@ -1164,7 +1162,7 @@ async def play_autocomplete(
     else:
         if previous and not previous[1].done():
             previous[1].cancel()
-        task = asyncio.create_task(_debounced_fetch(cur))
+        task = asyncio.create_task(asyncio.wait_for(_fetch(), timeout=budget))
         _play_ac_tasks[state_key] = (cur, task)
 
         def _cleanup(_t: asyncio.Task) -> None:

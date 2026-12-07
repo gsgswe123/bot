@@ -653,7 +653,7 @@ def _snapshot_runtime_cookiejar(path: str) -> Tuple[Optional[str], Any]:
     return tmp, _cleanup
 
 
-def acquire_runtime_cookiejar(*, writable: bool = True) -> Tuple[Optional[str], Any]:
+def acquire_runtime_cookiejar(*, writable: bool = True, wait_for_snapshot: bool = True) -> Tuple[Optional[str], Any]:
     """Return (cookiefile_path, release) for one yt-dlp run.
 
     `writable=True` hands over the shared jar and holds a lock for the caller's whole
@@ -664,9 +664,13 @@ def acquire_runtime_cookiejar(*, writable: bool = True) -> Tuple[Optional[str], 
     are the concurrent paths and have no rotation worth keeping.
     """
     if not writable:
-        with _COOKIE_JAR_LOCK:
+        if not _COOKIE_JAR_LOCK.acquire(blocking=wait_for_snapshot):
+            return None, (lambda: None)
+        try:
             path = _seed_runtime_cookiejar()
             return _snapshot_runtime_cookiejar(path) if path else (None, (lambda: None))
+        finally:
+            _COOKIE_JAR_LOCK.release()
 
     if not _COOKIE_JAR_LOCK.acquire(timeout=COOKIE_JAR_LOCK_TIMEOUT):
         # Another extraction is mid-flight. Degrade to a snapshot rather than block a
@@ -4140,6 +4144,7 @@ def ytdlp_options(
     use_cookies: bool = True,
     writable_cookies: bool = True,
     prepare_runtime: bool = True,
+    wait_for_cookie_snapshot: bool = True,
 ) -> Tuple[dict, Any]:
     """Build yt-dlp options and a cleanup callback.
 
@@ -4184,7 +4189,9 @@ def ytdlp_options(
 
     cookie_path, cleanup = (None, (lambda: None))
     if use_cookies:
-        cookie_path, cleanup = acquire_runtime_cookiejar(writable=writable_cookies)
+        cookie_path, cleanup = acquire_runtime_cookiejar(
+            writable=writable_cookies, wait_for_snapshot=wait_for_cookie_snapshot,
+        )
         if cookie_path and os.path.exists(cookie_path):
             opts["cookiefile"] = cookie_path
             # If cookies exist but yt-dlp can't read them, we WANT the warning. This is also
@@ -4433,42 +4440,34 @@ ytdlp_breaker = YtdlpCircuitBreaker()
 # Global semaphore to limit concurrent extraction
 _YTDLP_SEM = asyncio.Semaphore(max(1, YTDLP_CONCURRENCY))
 
-# Separate semaphore for lightweight search/autocomplete so it doesn't get blocked by stream extraction.
-# This helps /play autocomplete return *yt-dlp* results quickly even while a track is being extracted/played.
-YTDLP_SEARCH_CONCURRENCY = int(os.getenv("YTDLP_SEARCH_CONCURRENCY", os.getenv("YTDLP_AUTOCOMPLETE_CONCURRENCY", "2")))
-_YTDLP_SEARCH_SEM = asyncio.Semaphore(max(1, YTDLP_SEARCH_CONCURRENCY))
+# Keep metadata search responsive while playback extraction occupies its own workers.
+YTDLP_SEARCH_CONCURRENCY = max(1, _env_int("YTDLP_SEARCH_CONCURRENCY", _env_int("YTDLP_AUTOCOMPLETE_CONCURRENCY", 2)))
+_YTDLP_SEARCH_SEM = asyncio.Semaphore(YTDLP_SEARCH_CONCURRENCY)
+_YTDLP_SEARCH_EXECUTOR = ThreadPoolExecutor(max_workers=YTDLP_SEARCH_CONCURRENCY, thread_name_prefix="yt-search")
+
 
 async def _run_ytdlp_search(blocking_fn):
-    """Run a blocking yt-dlp SEARCH operation safely.
-
-    Uses a dedicated semaphore so search/autocomplete won't be starved by heavy extraction calls.
-    Cancellation semantics are the same as _run_ytdlp: if the coroutine is cancelled, we keep the
-    semaphore slot reserved until the underlying thread completes to avoid piling up threads.
-    """
+    """Reserve a worker until the live lookup finishes, even if Discord stops waiting."""
     # Respect global cooldown triggered by 429 backoff (avoid hammering when rate-limited)
     if time.time() < _ytdlp_global_cooldown_until and os.getenv("YTDLP_SEARCH_IGNORE_COOLDOWN", "").strip().lower() not in ("1", "true", "yes"):
         raise RuntimeError("yt-dlp cooldown active")
 
     loop = asyncio.get_running_loop()
-    await _YTDLP_SEARCH_SEM.acquire()
-    fut = loop.run_in_executor(_YTDLP_EXECUTOR, blocking_fn)
-    released = False
+    slots = _YTDLP_SEARCH_SEM
+    await slots.acquire()
     try:
-        return await fut
-    except asyncio.CancelledError:
-        async def _release_when_done():
-            try:
-                await asyncio.shield(fut)
-            except Exception:
-                pass
-            finally:
-                _YTDLP_SEARCH_SEM.release()
-        asyncio.create_task(_release_when_done())
-        released = True
+        future = loop.run_in_executor(_YTDLP_SEARCH_EXECUTOR, blocking_fn)
+    except BaseException:
+        slots.release()
         raise
-    finally:
-        if not released:
-            _YTDLP_SEARCH_SEM.release()
+
+    def release_slot(completed):
+        slots.release()
+        if not completed.cancelled():
+            completed.exception()
+
+    future.add_done_callback(release_slot)
+    return await asyncio.shield(future)
 
 
 async def _run_ytdlp(blocking_fn):
@@ -5253,7 +5252,6 @@ async def ytdlp_search_flat(
     query: str, *, limit: int = 10, engine: str = "yt", quick: bool = False
 ) -> List[dict]:
     """Fast keyword search using yt-dlp with extract_flat to reduce requests."""
-    loop = asyncio.get_running_loop()
     q = query.strip()
     if not q:
         return []
@@ -5275,6 +5273,7 @@ async def ytdlp_search_flat(
             use_cookies=_env_bool("YTDLP_SEARCH_COOKIES", True),
             writable_cookies=False,
             prepare_runtime=False,
+            wait_for_cookie_snapshot=not quick,
         )
         try:
             opts = dict(opts)
@@ -5287,6 +5286,7 @@ async def ytdlp_search_flat(
                 # Search metadata comes from the API response. Skip the separate client
                 # configuration page and leave retrying to the submitted /search command.
                 opts.setdefault("extractor_args", {}).setdefault("youtubetab", {})["skip"] = ["webpage"]
+                opts["socket_timeout"] = min(2.0, opts["socket_timeout"])
                 opts["retries"] = 0
                 opts["extractor_retries"] = 0
             opts["noplaylist"] = True

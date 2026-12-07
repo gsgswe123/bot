@@ -160,3 +160,69 @@ async def test_quick_youtube_search_skips_extra_webpage_request(monkeypatch):
     assert opts["extractor_args"]["youtubetab"]["skip"] == ["webpage"]
     assert opts["retries"] == opts["extractor_retries"] == 0
     extract.assert_called_once_with("ytsearch10:sóng gió", download=False)
+
+
+@pytest.mark.asyncio
+async def test_live_search_runs_while_playback_workers_are_busy(monkeypatch):
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    import core
+
+    release_playback = threading.Event()
+    with ThreadPoolExecutor(max_workers=1) as playback_pool:
+        playback_pool.submit(release_playback.wait)
+        monkeypatch.setattr(core, "_YTDLP_EXECUTOR", playback_pool)
+        monkeypatch.setattr(core, "_YTDLP_SEARCH_SEM", asyncio.Semaphore(1))
+        try:
+            result = await asyncio.wait_for(core._run_ytdlp_search(lambda: "live video"), timeout=1)
+            assert result == "live video"
+        finally:
+            release_playback.set()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_live_search_keeps_worker_slot_until_request_exits(monkeypatch):
+    import asyncio
+    import threading
+
+    import core
+
+    started = asyncio.Event()
+    finish_request = threading.Event()
+    loop = asyncio.get_running_loop()
+
+    def request():
+        loop.call_soon_threadsafe(started.set)
+        finish_request.wait()
+
+    slots = asyncio.Semaphore(1)
+    monkeypatch.setattr(core, "_YTDLP_SEARCH_SEM", slots)
+    first = asyncio.create_task(core._run_ytdlp_search(request))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=1)
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        await asyncio.sleep(0)
+        assert slots.locked()
+    finally:
+        finish_request.set()
+    assert await asyncio.wait_for(core._run_ytdlp_search(lambda: "new result"), timeout=1) == "new result"
+
+
+def test_live_autocomplete_does_not_wait_for_locked_cookie_jar(monkeypatch):
+    import threading
+
+    import core
+
+    jar_lock = threading.Lock()
+    monkeypatch.setattr(core, "_COOKIE_JAR_LOCK", jar_lock)
+    seed = Mock()
+    monkeypatch.setattr(core, "_seed_runtime_cookiejar", seed)
+    with jar_lock:
+        path, release = core.acquire_runtime_cookiejar(writable=False, wait_for_snapshot=False)
+    release()
+    assert path is None
+    seed.assert_not_called()
