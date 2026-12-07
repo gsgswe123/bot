@@ -39,13 +39,14 @@ def test_panel_embed_reports_actual_playback_status(panel_state, status):
 
     embed = core.build_now_playing_embed(panel_state).to_dict()
     description = embed["description"]
-    assert embed["title"] == "Phòng nhạc"
-    assert core.tr(123, f"panel_{status}") in description
-    assert "Hàng đợi · 1" in description
-    assert "Âm lượng · 90%" in description
+    assert embed["title"] == ("Phòng nhạc" if status in ("idle", "error") else "Sóng Gió")
+    assert core.tr(123, f"panel_{status}") in (description + embed.get("author", {}).get("name", ""))
+    fields = {field["name"]: field["value"] for field in embed["fields"]}
+    assert fields["Hàng đợi"] == "1"
+    assert fields["Âm lượng"] == "90%"
 
     if status in ("playing", "paused", "loading"):
-        assert "[Sóng Gió](https://youtu.be/example1234)" in description
+        assert embed["url"] == "https://youtu.be/example1234"
         assert "ICM Entertainment · Yêu cầu bởi <@12>" in description
         assert embed["thumbnail"]["url"] == panel_state.current.thumbnail
     if status in ("playing", "paused"):
@@ -85,45 +86,20 @@ async def test_panel_preserves_all_persistent_button_ids(panel_state):
 
 
 @pytest.mark.asyncio
-async def test_panel_refresh_reuses_existing_banner_and_keeps_buttons(panel_state):
+async def test_panel_removes_only_legacy_banner(panel_state):
     import core
 
-    # Old panels can be upgraded through the same edit path that refreshes new panels.
     edit = AsyncMock()
-    old = SimpleNamespace(attachments=[SimpleNamespace(filename="existing.txt")])
+    other = SimpleNamespace(filename="notes.txt")
+    old = SimpleNamespace(attachments=[other, SimpleNamespace(filename="music-panel.webp")])
     await core.deliver_music_panel(edit, panel_state, message=old)
-    upload = edit.await_args.kwargs["attachments"]
-    assert upload[0] is old.attachments[0]
-    assert upload[1].filename == "music-panel.webp"
+    assert edit.await_args.kwargs["attachments"] == [other]
     assert len(edit.await_args.kwargs["view"].children) == 15
 
-    edit.reset_mock()
-    updated = SimpleNamespace(attachments=[SimpleNamespace(filename="music-panel.webp")])
-    await core.deliver_music_panel(edit, panel_state, message=updated)
-    kwargs = edit.await_args.kwargs
-    assert "attachments" not in kwargs
-    assert kwargs["embed"].image.url == "attachment://music-panel.webp"
-
-
-@pytest.mark.asyncio
-async def test_panel_send_without_attach_permission(panel_state):
-    import core
-    import discord
-
-    forbidden = discord.Forbidden(SimpleNamespace(status=403, reason="Forbidden"), {"code": 50013})
-    sends = []
-
-    async def send(**kwargs):
-        sends.append((kwargs["embed"].to_dict(), kwargs.get("file"), kwargs["view"]))
-        if "file" in kwargs:
-            raise forbidden
-        return "sent"
-
-    assert await core.deliver_music_panel(send, panel_state) == "sent"
-    assert sends[0][1].filename == "music-panel.webp"
-    assert sends[1][1] is None
-    assert "image" not in sends[1][0]
-    assert len(sends[1][2].children) == 15
+    send = AsyncMock()
+    await core.deliver_music_panel(send, panel_state)
+    assert set(send.await_args.kwargs) == {"embed", "view"}
+    assert "image" not in send.await_args.kwargs["embed"].to_dict()
 
 
 def test_channel_metadata_supports_older_track_snapshots():

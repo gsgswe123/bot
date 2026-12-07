@@ -2098,8 +2098,9 @@ TRANSLATIONS = {
         "panel_loading": "Đang tải",
         "panel_error": "Lỗi phát nhạc",
         "panel_requested": "Yêu cầu bởi {member}",
-        "panel_queue_count": "Hàng đợi · {count}",
-        "panel_volume": "Âm lượng · {volume}%",
+        "panel_voice": "Kênh thoại",
+        "panel_queue_count": "Hàng đợi",
+        "panel_volume": "Âm lượng",
         "panel_modes": "Chế độ",
         "panel_repeat_one": "Lặp bài",
         "panel_repeat_all": "Lặp hàng",
@@ -2198,8 +2199,9 @@ TRANSLATIONS = {
         "panel_loading": "Loading",
         "panel_error": "Playback error",
         "panel_requested": "Requested by {member}",
-        "panel_queue_count": "Queue · {count}",
-        "panel_volume": "Volume · {volume}%",
+        "panel_voice": "Voice",
+        "panel_queue_count": "Queue",
+        "panel_volume": "Volume",
         "panel_modes": "Modes",
         "panel_repeat_one": "Repeat track",
         "panel_repeat_all": "Repeat queue",
@@ -5555,7 +5557,7 @@ def build_filter_chain(filters: List[str], *, pre_gain: float = 1.0) -> str:
 
 
 
-PANEL_BANNER = Path(__file__).resolve().parent / "assets" / "music-panel.webp"
+LEGACY_PANEL_BANNER = "music-panel.webp"
 
 
 def panel_text(value: str, limit: int) -> str:
@@ -5599,7 +5601,11 @@ def build_now_playing_embed(state: "MusicState") -> discord.Embed:
             f"{tr(gid, 'panel_play_url')} · {panel_track_link(failed_track)} · `/play`"
         )
     elif track:
-        lines = [f"**{tr(gid, status)}**", f"**{panel_track_link(track)}**"]
+        embed.set_author(name=tr(gid, status))
+        embed.title = " ".join(track.title.split())[:256]
+        if track.webpage_url.startswith(("https://", "http://")):
+            embed.url = track.webpage_url
+        lines = []
         metadata = []
         if track.channel:
             metadata.append(panel_text(track.channel, 56))
@@ -5624,13 +5630,10 @@ def build_now_playing_embed(state: "MusicState") -> discord.Embed:
     else:
         embed.description = tr(gid, "panel_idle")
 
-    stats = [
-        tr(gid, "panel_queue_count", count=len(state.queue)),
-        tr(gid, "panel_volume", volume=round(state.volume * 100)),
-    ]
     if vc and vc.channel:
-        stats.insert(0, vc.channel.mention)
-    embed.description += "\n\n" + "  •  ".join(stats)
+        embed.add_field(name=tr(gid, "panel_voice"), value=vc.channel.mention)
+    embed.add_field(name=tr(gid, "panel_queue_count"), value=str(len(state.queue)))
+    embed.add_field(name=tr(gid, "panel_volume"), value=f"{round(state.volume * 100)}%")
     settings = GuildSettings.get(gid)
     modes = []
     if state.repeat_mode == RepeatMode.ONE:
@@ -5652,33 +5655,14 @@ def build_now_playing_embed(state: "MusicState") -> discord.Embed:
 
 
 async def deliver_music_panel(deliver, state: "MusicState", *, message=None, controls=True, **kwargs):
-    """Send or edit a panel, reusing the banner attachment on subsequent edits."""
-    embed = build_now_playing_embed(state)
+    """Remove the retired artwork when refreshing an existing panel."""
     if controls:
         kwargs["view"] = PersistentMusicView(state)
-
-    attachments = message.attachments if message is not None else []
-    has_banner = any(attachment.filename == PANEL_BANNER.name for attachment in attachments)
-    if has_banner:
-        embed.set_image(url=f"attachment://{PANEL_BANNER.name}")
-        return await deliver(embed=embed, **kwargs)
-
-    try:
-        banner = discord.File(PANEL_BANNER, description="3D hi-fi amplifier")
-    except FileNotFoundError:
-        return await deliver(embed=embed, **kwargs)
-
-    embed.set_image(url=f"attachment://{banner.filename}")
-    upload = {"file": banner} if message is None else {"attachments": [*attachments, banner]}
-    try:
-        return await deliver(embed=embed, **kwargs, **upload)
-    except discord.Forbidden as exc:
-        if exc.code != 50013:
-            raise
-        embed.set_image(url=None)
-        return await deliver(embed=embed, **kwargs)
-    finally:
-        banner.close()
+    if message is not None:
+        kept = [asset for asset in message.attachments if asset.filename != LEGACY_PANEL_BANNER]
+        if len(kept) != len(message.attachments):
+            kwargs["attachments"] = kept
+    return await deliver(embed=build_now_playing_embed(state), **kwargs)
 
 
 # ============================================================================================
