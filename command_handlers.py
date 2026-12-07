@@ -1104,8 +1104,10 @@ def _sanitize_play_query(query: Optional[str]) -> str:
 PLAY_AC_SEARCH_LIMIT = max(5, min(20, _env_int("PLAY_AC_SEARCH_LIMIT", 15)))
 
 
-def _youtube_video_results(entries: List[dict], requester_id: Optional[int]) -> List[Track]:
-    tracks: List[Track] = []
+def _youtube_video_results(
+    entries: List[dict], requester_id: Optional[int]
+) -> List[Tuple[Track, dict]]:
+    results: List[Tuple[Track, dict]] = []
     seen: set[str] = set()
     for entry in entries:
         try:
@@ -1119,8 +1121,42 @@ def _youtube_video_results(entries: List[dict], requester_id: Optional[int]) -> 
             continue
         seen.add(track.id)
         track.webpage_url = f"https://youtu.be/{track.id}"
-        tracks.append(track)
-    return tracks
+        results.append((track, entry))
+    return results
+
+
+_PLAY_VERSIONS = {
+    "live", "cover", "karaoke", "reaction", "remix", "slowed",
+    "reverb", "nightcore", "sped", "acoustic", "lyrics",
+}
+_PLAY_OFFICIAL_MARKERS = {"official", "audio", "mv"}
+
+
+def _play_choice_name(track: Track, entry: dict, query: str) -> str:
+    title = " ".join((track.title or "").split()) or "Unknown title"
+    channel = " ".join(str(entry.get("channel") or entry.get("uploader") or "").split())
+    if len(channel) > 24:
+        channel = channel[:23].rstrip() + "…"
+
+    status = entry.get("live_status")
+    if status == "is_live" or entry.get("is_live"):
+        detail = "🔴 LIVE"
+    elif status == "is_upcoming":
+        detail = "Premiere"
+    else:
+        detail = fmt_duration_mmss(track.duration) if track.duration else ""
+
+    suffix = "".join(f" · {part}" for part in (channel, detail) if part)
+    # Discord can filter the returned labels against what the user actually typed.
+    available = 100 - len(suffix)
+    visible_title = title if len(title) <= available else title[:available - 1]
+    prefix = ""
+    if query.casefold() not in visible_title.casefold() and len(query) <= 52:
+        prefix = f"{query} ▸ "
+    available -= len(prefix)
+    if len(title) > available:
+        title = title[:available - 1].rstrip() + "…"
+    return prefix + title + suffix
 
 
 @play.autocomplete("query")
@@ -1187,57 +1223,34 @@ async def play_autocomplete(
         log.debug("play autocomplete search failed: %s", exc)
         entries = []
 
-    tracks = _youtube_video_results(entries[:25], requester_id)
+    results = _youtube_video_results(entries[:25], requester_id)
+    query_norm = _norm_text(cur)
+    query_words = set(re.findall(r"\w+", query_norm))
+    requested_versions = query_words & _PLAY_VERSIONS
 
-    # Rank video matches by title.
-    qn_title = _norm_text(cur)
+    def relevance(result: Tuple[Track, dict]) -> int:
+        track, entry = result
+        title = _norm_text(track.title)
+        title_words = set(re.findall(r"\w+", title))
+        channel = _norm_text(str(entry.get("channel") or entry.get("uploader") or ""))
+        channel_words = set(re.findall(r"\w+", channel))
+        versions = title_words & _PLAY_VERSIONS
+        if entry.get("live_status") == "is_live" or entry.get("is_live"):
+            versions.add("live")
+        return (
+            20 * title.startswith(query_norm)
+            + 5 * len(query_words & title_words)
+            + 3 * len(query_words & (channel_words - title_words))
+            + 8 * len(requested_versions & versions)
+            - 3 * len(versions - requested_versions)
+            + 2 * bool(title_words & _PLAY_OFFICIAL_MARKERS)
+        )
 
-    def _score(t: Track) -> float:
-        title_n = _norm_text(t.title or "")
-        if not title_n:
-            return -1e9
-        score = 0.0
-        if title_n.startswith(qn_title):
-            score += 20.0
-        toks = [x for x in qn_title.split() if x]
-        for tok in toks:
-            if tok in title_n:
-                score += 6.0
-        for bad in ("live", "cover", "karaoke", "reaction", "remix", "slowed", "reverb", "nightcore", "sped"):
-            if bad in title_n:
-                score -= 6.0
-        for good in ("official", "audio", "mv", "lyrics"):
-            if good in title_n:
-                score += 1.0
-        score -= min(10.0, len(title_n) / 40.0)
-        return score
-
-    if tracks:
-        tracks.sort(key=_score, reverse=True)
-
-    # --- Build Discord choices (max 25) ---
-    out: List[app_commands.Choice[str]] = []
-
-    for t in tracks:
-        title = (t.title or "").strip() or "(unknown)"
-        dur = fmt_duration_mmss(t.duration)
-
-        # Discord client đôi khi filter theo chuỗi đang gõ (accent-sensitive).
-        # Nếu title không chứa đúng input (ví dụ gõ sai dấu), option có thể bị ẩn.
-        base_name = f"{title} - {dur}"
-        if cur.lower() not in title.lower():
-            name = f"{cur} ▸ {base_name}"
-        else:
-            name = base_name
-
-        if len(name) > 100:
-            name = name[:97] + "…"
-
-        out.append(app_commands.Choice(name=name, value=t.webpage_url))
-        if len(out) >= 25:
-            break
-
-    return out
+    results.sort(key=relevance, reverse=True)
+    return [
+        app_commands.Choice(name=_play_choice_name(track, entry, cur), value=track.webpage_url)
+        for track, entry in results
+    ]
 
 
 @bot.tree.command(name="search", description="🔎 Tìm video trực tiếp trên YouTube rồi chọn bài")
@@ -1257,7 +1270,7 @@ async def search(interaction: discord.Interaction, query: str):
         await interaction.followup.send("❌ Không tìm được video từ YouTube.", ephemeral=True)
         return
 
-    picks = _youtube_video_results(entries, interaction.user.id)
+    picks = [track for track, _ in _youtube_video_results(entries, interaction.user.id)]
     if not picks:
         await interaction.followup.send("❌ YouTube không trả về video phù hợp.", ephemeral=True)
         return

@@ -60,7 +60,8 @@ async def test_play_autocomplete_returns_youtube_video_links(monkeypatch, tmp_pa
 
     entries = [
         {"id": "j8U06veqxdU", "title": "Sóng Gió | Official Music Video",
-         "url": "https://www.youtube.com/watch?v=j8U06veqxdU", "duration": 351},
+         "url": "https://www.youtube.com/watch?v=j8U06veqxdU", "duration": 351,
+         "channel": "JACK", "uploader": "Ignored alias"},
         {"id": "example1234", "title": "Sóng Gió Acoustic",
          "url": "https://www.youtube.com/watch?v=example1234", "duration": 260},
     ]
@@ -84,7 +85,7 @@ async def test_play_autocomplete_returns_youtube_video_links(monkeypatch, tmp_pa
     assert {choice.value for choice in choices} == {
         "https://youtu.be/j8U06veqxdU", "https://youtu.be/example1234",
     }
-    assert any("5:51" in choice.name for choice in choices)
+    assert choices[0].name == "Sóng Gió | Official Music Video · JACK · 05:51"
 
 
 @pytest.mark.asyncio
@@ -226,3 +227,34 @@ def test_live_autocomplete_does_not_wait_for_locked_cookie_jar(monkeypatch):
     release()
     assert path is None
     seed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_play_autocomplete_prioritizes_requested_version_and_preserves_metadata(monkeypatch, tmp_path):
+    monkeypatch.setenv("MUSICBOT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("YTDLP_COOKIES_FILE", "")
+    import command_handlers as handlers
+    import discord
+
+    search = AsyncMock(return_value=[
+        {"id": "j8U06veqxdU", "title": "Sóng Gió Official", "url": "https://youtu.be/j8U06veqxdU"},
+        {"id": "example1234", "title": "Sóng Gió | " + "Acoustic session " * 10,
+         "url": "https://youtu.be/example1234", "channel": "Studio",
+         "live_status": "is_live"},
+        {"id": "example1234", "title": "Duplicate", "url": "https://youtu.be/example1234"},
+    ])
+    monkeypatch.setattr(handlers, "_play_ac_tasks", {})
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", search)
+    interaction = SimpleNamespace(
+        user=SimpleNamespace(id=456), guild_id=789, created_at=discord.utils.utcnow(),
+    )
+
+    choices = await handlers.play_autocomplete(interaction, "song gio acoustic")
+
+    search.assert_awaited_once()
+    assert [choice.value for choice in choices] == [
+        "https://youtu.be/example1234", "https://youtu.be/j8U06veqxdU",
+    ]
+    assert choices[0].name.startswith("song gio acoustic ▸ Sóng Gió")
+    assert choices[0].name.endswith("… · Studio · 🔴 LIVE")
+    assert len(choices[0].name) <= 100
