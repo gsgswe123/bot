@@ -936,7 +936,7 @@ async def panel(interaction: discord.Interaction):
         return
     st = bot.music.state(interaction.guild)
     st.last_text_channel_id = interaction.channel_id
-    msg = await interaction.followup.send(embed=build_now_playing_embed(st), view=PersistentMusicView(st), wait=True)
+    msg = await deliver_music_panel(interaction.followup.send, st, wait=True)
     # remember (also caches the Message so refreshes skip a fetch_message round trip)
     st.remember_panel(msg)
     await interaction.followup.send(tr(interaction.guild.id, "panel_sent"), ephemeral=True)
@@ -994,6 +994,7 @@ async def play(
             duration=cached.duration,
             thumbnail=cached.thumbnail,
             requester_id=interaction.user.id,
+            channel=cached.channel,
         )
         if next:
             st.queue.appendleft(track)
@@ -1021,6 +1022,7 @@ async def play(
                             webpage_url=tracks_to_add[0].webpage_url,
                             duration=tracks_to_add[0].duration,
                             thumbnail=tracks_to_add[0].thumbnail,
+                            channel=tracks_to_add[0].channel,
                         )
                     )
         except Exception:
@@ -1059,7 +1061,10 @@ async def play(
         # cache extracted metadata (best-effort)
         for t in tracks_to_add[:10]:
             if t.id and t.title and t.webpage_url:
-                cache_put_track(CachedTrack(id=t.id, title=t.title, webpage_url=t.webpage_url, duration=t.duration, thumbnail=t.thumbnail))
+                cache_put_track(CachedTrack(
+                    id=t.id, title=t.title, webpage_url=t.webpage_url,
+                    duration=t.duration, thumbnail=t.thumbnail, channel=t.channel,
+                ))
 
     if not tracks_to_add:
         await interaction.followup.send("❌ Không tìm thấy bài.")
@@ -1151,31 +1156,41 @@ _PLAY_VERSIONS = {
 _PLAY_OFFICIAL_MARKERS = {"official", "audio", "mv"}
 
 
-def _play_choice_name(track: Track, entry: dict, query: str) -> str:
-    title = " ".join((track.title or "").split()) or "Unknown title"
-    channel = " ".join(str(entry.get("channel") or entry.get("uploader") or "").split())
-    if len(channel) > 24:
-        channel = channel[:23].rstrip() + "…"
-
+def _video_length_label(track: Track, entry: dict) -> str:
     status = entry.get("live_status")
     if status == "is_live" or entry.get("is_live"):
-        detail = "🔴 LIVE"
-    elif status == "is_upcoming":
-        detail = "Premiere"
-    else:
-        detail = fmt_duration_mmss(track.duration) if track.duration else ""
+        return "🔴 LIVE"
+    if status == "is_upcoming":
+        return "Premiere"
+    duration = fmt_duration_mmss(track.duration)
+    return duration if duration not in ("??:??", "00:00") and len(duration) <= 16 else ""
 
-    suffix = "".join(f" · {part}" for part in (channel, detail) if part)
-    # Discord can filter the returned labels against what the user actually typed.
-    available = 100 - len(suffix)
-    visible_title = title if len(title) <= available else title[:available - 1]
-    prefix = ""
-    if query.casefold() not in visible_title.casefold() and len(query) <= 52:
-        prefix = f"{query} ▸ "
-    available -= len(prefix)
+
+def _play_choice_name(track: Track, entry: dict, query: str) -> str:
+    title = " ".join(track.title.split())
+    duration = _video_length_label(track, entry)
+    duration_suffix = f" · {duration}" if duration else ""
+    channel = track.channel or ""
+    if len(channel) > 20:
+        channel = channel[:19].rstrip() + "…"
+    channel_suffix = f" · {channel}" if channel else ""
+
+    # Discord can filter by the text typed, including accents. Keep it visible
+    # if the title spelling differs or truncation would cut it off.
+    available = 68 - len(channel_suffix) - len(duration_suffix)
+    visible = title if len(title) <= available else title[:available-1]
+    prefix = f"{query} ▸ " if len(query) <= 52 and query.casefold() not in visible.casefold() else ""
+    budget = max(68, len(prefix) + 32)
+    available = budget - len(prefix) - len(duration_suffix)
+    if available - len(channel_suffix) >= min(len(title), 26):
+        available -= len(channel_suffix)
+    else:
+        channel_suffix = ""
+
     if len(title) > available:
-        title = title[:available - 1].rstrip() + "…"
-    return prefix + title + suffix
+        title = title[:available-1].rstrip() + "…"
+    return prefix + title + channel_suffix + duration_suffix
+
 
 
 async def play_autocomplete(
@@ -1200,7 +1215,12 @@ async def play_autocomplete(
     # Reserve at least 0.9s for Discord's HTTP callback on a slow connection.
     budget = min(AUTOCOMPLETE_TIMEOUT, 2.1 - max(0.0, age))
     # Discord limits choice values to 100 characters. Preserve longer typed queries for Enter.
-    fallback = [app_commands.Choice(name=f"Tìm trên YouTube · {cur}"[:100], value=cur)] if len(cur) <= 100 else []
+    fallback = []
+    if len(cur) <= 100:
+        name = tr(gid, "search_fallback", query=cur)
+        if len(name) > 100:
+            name = cur
+        fallback = [app_commands.Choice(name=name, value=cur)]
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         return fallback
 
@@ -1250,8 +1270,8 @@ async def play_autocomplete(
         entries = []
 
     if not isinstance(entries, list):
-        return []
-    results = _rank_youtube_videos(cur, entries, requester_id)
+        return fallback
+    results = _rank_youtube_videos(cur, entries, requester_id)[:8]
     return [
         app_commands.Choice(name=_play_choice_name(track, entry, cur), value=track.webpage_url)
         for track, entry in results
@@ -1288,7 +1308,7 @@ def _rank_youtube_videos(
         track, entry = result
         title = _norm_text(track.title)
         title_words = set(re.findall(r"\w+", title))
-        channel = _norm_text(str(entry.get("channel") or entry.get("uploader") or ""))
+        channel = _norm_text(track.channel or "")
         channel_words = set(re.findall(r"\w+", channel))
         versions = title_words & _PLAY_VERSIONS
         if entry.get("live_status") == "is_live" or entry.get("is_live"):
@@ -1335,22 +1355,27 @@ async def _send_youtube_picker(
         await interaction.followup.send("❌ YouTube không trả về video phù hợp.", ephemeral=True)
         return
 
+    gid = interaction.guild.id
     embed = discord.Embed(
-        title=tr(interaction.guild.id, "search_pick"),
-        description=f"YouTube · {discord.utils.escape_markdown(query)}",
-        color=discord.Color.blurple(),
+        title=tr(gid, "search_results"),
+        description=f"**{panel_text(query, 200)}** · {tr(gid, 'search_count', count=len(results))}",
+        color=0x2DD4BF,
     )
-    await interaction.followup.send(
-        embed=embed,
-        view=SearchPickView(
-            [track for track, _ in results],
-            guild_id=interaction.guild.id,
-            user_id=interaction.user.id,
-            labels=[_play_choice_name(track, entry, "") for track, entry in results],
-            play_next=play_next,
-        ),
-        ephemeral=True,
+    descriptions = []
+    for track, entry in results:
+        channel = track.channel or ""
+        if len(channel) > 70:
+            channel = channel[:69].rstrip() + "…"
+        descriptions.append(" · ".join(part for part in (channel, _video_length_label(track, entry)) if part))
+
+    view = SearchPickView(
+        [track for track, _ in results],
+        guild_id=gid,
+        user_id=interaction.user.id,
+        descriptions=descriptions,
+        play_next=play_next,
     )
+    view.message = await interaction.followup.send(embed=embed, view=view, ephemeral=True, wait=True)
 
 
 @bot.tree.command(name="search", description="🔎 Tìm video trực tiếp trên YouTube rồi chọn bài")
@@ -1367,7 +1392,7 @@ async def nowplaying(interaction: discord.Interaction):
     if not interaction.guild:
         return
     st = bot.music.state(interaction.guild)
-    await interaction.followup.send(embed=build_now_playing_embed(st), view=PersistentMusicView(st), ephemeral=True)
+    await deliver_music_panel(interaction.followup.send, st, ephemeral=True)
 
 
 @bot.tree.command(name="queue", description="📜 Xem hàng đợi (có phân trang)")

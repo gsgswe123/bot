@@ -115,7 +115,7 @@ async def test_play_autocomplete_cleans_label_and_ignores_cached_video(monkeypat
 
     assert search.await_args.args == ("sóng gió",)
     cache.assert_not_called()
-    assert [(c.name, c.value) for c in choices] == [("Tìm trên YouTube · sóng gió", "sóng gió")]
+    assert [(c.name, c.value) for c in choices] == [("sóng gió · Tìm trên YouTube", "sóng gió")]
 
 
 @pytest.mark.asyncio
@@ -307,7 +307,9 @@ async def test_play_submitted_keyword_waits_for_live_video_choices(monkeypatch, 
     bot_state.assert_not_called()
     view = followup.send.await_args.kwargs["view"]
     assert view.picks[0].webpage_url == "https://youtu.be/j8U06veqxdU"
-    assert view.select.options[0].label == "Sóng Gió · JACK · 05:51"
+    assert view.select.options[0].label == "Sóng Gió"
+    assert view.select.options[0].description == "JACK · 05:51"
+    assert "1 video" in followup.send.await_args.kwargs["embed"].description
     assert view.play_next
 
 
@@ -381,7 +383,10 @@ async def test_play_picker_can_queue_next_only_once(monkeypatch):
     assert list(state.queue) == [track, existing]
     voice_connect.assert_awaited_once()
     state.wake.assert_called_once()
-    first.edit_original_response.assert_awaited_once_with(view=None)
+    first.edit_original_response.assert_awaited_once_with(
+        content=core.tr(789, "queued", title="Sóng Gió"), embed=None, view=None,
+    )
+    first.followup.send.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -522,3 +527,51 @@ async def test_typing_new_phrase_retires_previous_search(monkeypatch):
     choices = await handlers.play_autocomplete(interaction, "song gio acoustic")
     assert await first == []
     assert [(c.name, c.value) for c in choices] == [("song gio acoustic ▸ Sóng Gió Acoustic", "https://youtu.be/example1234")]
+
+
+@pytest.mark.asyncio
+async def test_inline_results_cap_preserves_ranked_video_urls(monkeypatch):
+    import discord
+    import command_handlers as handlers
+
+    entries = [
+        {"id": f"song{index:07d}", "title": f"Sóng Gió · Bản {index}",
+         "url": f"https://youtu.be/song{index:07d}", "duration": 351}
+        for index in range(15)
+    ]
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", AsyncMock(return_value=entries))
+    interaction = SimpleNamespace(
+        guild_id=789, user=SimpleNamespace(id=456), created_at=discord.utils.utcnow(),
+    )
+    choices = await handlers.play_autocomplete(interaction, "sóng gió")
+    assert [choice.value for choice in choices] == [entry["url"] for entry in entries[:8]]
+    assert all(choice.name.endswith(" · 05:51") for choice in choices)
+
+
+@pytest.mark.asyncio
+async def test_expired_search_picker_removes_menu():
+    import core
+
+    track = core.Track("example1234", "Sóng Gió", "https://youtu.be/example1234")
+    view = core.SearchPickView([track], guild_id=789, user_id=456)
+    view.message = SimpleNamespace(edit=AsyncMock())
+
+    await view.on_timeout()
+
+    view.message.edit.assert_awaited_once_with(
+        content=core.tr(789, "search_expired"), view=None, embed=None,
+    )
+
+
+def test_inline_label_retains_query_when_title_is_truncated():
+    import command_handlers as handlers
+
+    query = "sóng gió"
+    track = handlers.Track(
+        "example1234", f"{'Nhạc tuyển chọn ' * 3}{query} | Video", "https://youtu.be/example1234",
+        duration=351, channel="ICM Entertainment",
+    )
+    label = handlers._play_choice_name(track, {}, query)
+    assert label.startswith("sóng gió ▸ ")
+    assert label.endswith(" · ICM Entertainment · 05:51")
+    assert len(label) <= 68

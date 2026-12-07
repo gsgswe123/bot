@@ -1296,6 +1296,7 @@ class AudioCache:
                 "title": info.get("title") or "",
                 "duration": info.get("duration"),
                 "thumbnail": info.get("thumbnail") or "",
+                "channel": track_channel(info),
             }
             self._maybe_save_index(force=True)
             self._evict_if_needed()
@@ -2090,6 +2091,40 @@ def _groups_to_filters(groups: Dict[str, List[str]]) -> List[str]:
 # -------------------------
 TRANSLATIONS = {
     "vi": {
+        "panel_title": "Phòng nhạc",
+        "panel_idle": "Chưa phát bài nào. Dùng /play để chọn nhạc.",
+        "panel_playing": "Đang phát",
+        "panel_paused": "Tạm dừng",
+        "panel_loading": "Đang tải",
+        "panel_error": "Lỗi phát nhạc",
+        "panel_requested": "Yêu cầu bởi {member}",
+        "panel_queue_count": "Hàng đợi · {count}",
+        "panel_volume": "Âm lượng · {volume}%",
+        "panel_modes": "Chế độ",
+        "panel_repeat_one": "Lặp bài",
+        "panel_repeat_all": "Lặp hàng",
+        "panel_shuffle": "Trộn",
+        "panel_autoplay": "Tự phát",
+        "panel_filters": "Bộ lọc",
+        "panel_play_url": "Thử lại bài",
+        "panel_btn_restart": "Từ đầu",
+        "panel_btn_pause_resume": "Tạm dừng",
+        "panel_btn_resume": "Tiếp tục",
+        "panel_btn_skip": "Bỏ qua",
+        "panel_btn_stop": "Dừng",
+        "panel_btn_open_filters": "Bộ lọc",
+        "panel_btn_repeat": "Lặp",
+        "panel_btn_shuffle": "Trộn",
+        "panel_btn_queue": "Hàng đợi",
+        "panel_btn_lyrics_modal": "Lời bài",
+        "panel_btn_nowplaying": "Bài này",
+        "panel_btn_refresh": "Làm mới",
+        "panel_btn_spawn_panel": "Gửi panel",
+        "search_results": "Kết quả YouTube",
+        "search_count": "{count} video",
+        "search_placeholder": "Chọn video để thêm vào hàng đợi",
+        "search_expired": "Danh sách đã hết hạn. Dùng `/play` để tìm lại.",
+        "search_fallback": "{query} · Tìm trên YouTube",
         "need_voice": "❌ Bạn phải ở trong voice channel để dùng lệnh này.",
         "need_same_voice": "❌ Bạn phải ở cùng voice với bot để dùng nút/lệnh này.",
         "no_permission": "❌ Bạn không có quyền DJ/Manage Server để làm việc này.",
@@ -2120,7 +2155,6 @@ TRANSLATIONS = {
         "stay_off": "🔴 24/7: **OFF**",
         "panel_sent": "✅ Đã gửi panel.",
         "settings_saved": "✅ Đã lưu settings.",
-        "search_pick": "🔎 Chọn bài bạn muốn phát:",
         # Filter menu
         "filter_pick_max": "chọn tối đa 3",
         "filter_group_none": "Tắt filter trong nhóm này",
@@ -2157,6 +2191,40 @@ TRANSLATIONS = {
         "health_warn": "Có mục cần chú ý.",
     },
     "en": {
+        "panel_title": "Music Room",
+        "panel_idle": "Nothing is playing. Use /play to choose music.",
+        "panel_playing": "Playing",
+        "panel_paused": "Paused",
+        "panel_loading": "Loading",
+        "panel_error": "Playback error",
+        "panel_requested": "Requested by {member}",
+        "panel_queue_count": "Queue · {count}",
+        "panel_volume": "Volume · {volume}%",
+        "panel_modes": "Modes",
+        "panel_repeat_one": "Repeat track",
+        "panel_repeat_all": "Repeat queue",
+        "panel_shuffle": "Shuffle",
+        "panel_autoplay": "Autoplay",
+        "panel_filters": "Filters",
+        "panel_play_url": "Retry track",
+        "panel_btn_restart": "Restart",
+        "panel_btn_pause_resume": "Pause",
+        "panel_btn_resume": "Resume",
+        "panel_btn_skip": "Skip",
+        "panel_btn_stop": "Stop",
+        "panel_btn_open_filters": "Filters",
+        "panel_btn_repeat": "Repeat",
+        "panel_btn_shuffle": "Shuffle",
+        "panel_btn_queue": "Queue",
+        "panel_btn_lyrics_modal": "Lyrics",
+        "panel_btn_nowplaying": "Now",
+        "panel_btn_refresh": "Refresh",
+        "panel_btn_spawn_panel": "Post panel",
+        "search_results": "YouTube results",
+        "search_count": "{count} videos",
+        "search_placeholder": "Choose a video to queue",
+        "search_expired": "This list expired. Use `/play` to search again.",
+        "search_fallback": "{query} · Search YouTube",
         "need_voice": "❌ You must be in a voice channel.",
         "need_same_voice": "❌ You must be in the same voice channel as the bot.",
         "no_permission": "❌ You don't have DJ/Manage Server permission.",
@@ -2187,7 +2255,6 @@ TRANSLATIONS = {
         "stay_off": "🔴 24/7: **OFF**",
         "panel_sent": "✅ Panel sent.",
         "settings_saved": "✅ Settings saved.",
-        "search_pick": "🔎 Pick a track:",
         # Filter menu
         "filter_pick_max": "pick up to 3",
         "filter_group_none": "Turn off filters in this group",
@@ -2393,6 +2460,7 @@ class CachedTrack:
     duration: Optional[int] = None
     thumbnail: Optional[str] = None
     extracted_at: float = field(default_factory=lambda: time.time())
+    channel: Optional[str] = None
 
     def is_fresh(self, max_age_sec: int = 60 * 60 * 24 * 7) -> bool:
         return (time.time() - self.extracted_at) < max_age_sec
@@ -2406,6 +2474,7 @@ class CachedTrack:
             duration=d.get("duration"),
             thumbnail=d.get("thumbnail"),
             extracted_at=d.get("extracted_at", time.time()),
+            channel=track_channel(d),
         )
 
 
@@ -3694,6 +3763,14 @@ async def fetch_auto(track: "Track") -> Optional[List[Tuple[int, str]]]:
 lyrics_fetcher = LegalLyricsFetcher()
 LYRICS_AUTO_ENABLE = os.getenv("LYRICS_AUTO_ENABLE", "0") == "1"
 
+def track_channel(info: dict) -> Optional[str]:
+    for key in ("channel", "uploader"):
+        value = info.get(key)
+        if isinstance(value, str) and value.strip():
+            return " ".join(value.split())
+    return None
+
+
 @dataclass
 class Track:
     id: str
@@ -3702,6 +3779,7 @@ class Track:
     duration: Optional[int] = None
     thumbnail: Optional[str] = None
     requester_id: Optional[int] = None
+    channel: Optional[str] = None
 
     @staticmethod
     def from_ytdlp_info(info: dict, requester_id: Optional[int]) -> "Track":
@@ -3728,12 +3806,13 @@ class Track:
             duration=info.get("duration"),
             thumbnail=info.get("thumbnail"),
             requester_id=requester_id,
+            channel=track_channel(info),
         )
 
     def to_dict(self) -> dict:
         """JSON-able form for the restart resume snapshot (B1).
 
-        Only the six declared fields are written -- no stream URL. googlevideo URLs are
+        Only stable track metadata is written. googlevideo URLs are
         IP-and-time bound and dead within hours, so persisting one would guarantee a failed
         resume; the webpage_url is re-extracted on restore instead.
         """
@@ -3744,6 +3823,7 @@ class Track:
             "duration": self.duration,
             "thumbnail": self.thumbnail,
             "requester_id": self.requester_id,
+            "channel": self.channel,
         }
 
     @staticmethod
@@ -3775,6 +3855,7 @@ class Track:
             duration=dur,
             thumbnail=(str(raw["thumbnail"]) if raw.get("thumbnail") else None),
             requester_id=req,
+            channel=track_channel(raw),
         )
 
 
@@ -5244,6 +5325,7 @@ def _search_cache_set(key: str, tracks: List[Track]) -> None:
                 "webpage_url": t.webpage_url,
                 "duration": t.duration,
                 "thumbnail": t.thumbnail,
+                "channel": t.channel,
             }
         )
     _search_cache[key] = (time.time() + SEARCH_CACHE_TTL, payload)
@@ -5398,6 +5480,7 @@ async def search_tracks(
                         duration=ct.duration,
                         thumbnail=ct.thumbnail,
                         requester_id=requester_id,
+                        channel=ct.channel,
                     )
                 )
                 if len(results) >= limit:
@@ -5472,49 +5555,130 @@ def build_filter_chain(filters: List[str], *, pre_gain: float = 1.0) -> str:
 
 
 
+PANEL_BANNER = Path(__file__).resolve().parent / "assets" / "music-panel.webp"
+
+
+def panel_text(value: str, limit: int) -> str:
+    text = " ".join(value.split())
+    if len(text) > limit:
+        text = text[:limit-1].rstrip() + "…"
+    return discord.utils.escape_mentions(discord.utils.escape_markdown(text))
+
+
+def panel_track_link(track: Track) -> str:
+    title = panel_text(track.title, 180)
+    url = track.webpage_url
+    if url.startswith(("https://", "http://")) and not any(c.isspace() for c in url):
+        # Keep parentheses within the URL from closing Discord's Markdown link.
+        url = url.replace("(", "%28").replace(")", "%29")
+        return f"[{title}]({url})"
+    return title
+
+
 def build_now_playing_embed(state: "MusicState") -> discord.Embed:
-    t = state.current
-    e = discord.Embed(
-        title="🎶 Ultimate Music Panel",
-        description="Premium-like panel • Buttons + Filters + Queue tools",
-        color=discord.Color.blurple(),
-    )
-    if t:
-        e.add_field(name="Now Playing", value=f"[{t.title}]({t.webpage_url})", inline=False)
-        e.add_field(name="Duration", value=fmt_duration(t.duration), inline=True)
-
-        # progress estimate
-        pos = state.estimate_position()
-        if pos is not None and t.duration:
-            e.add_field(name="Progress", value=f"{fmt_duration(pos)} / {fmt_duration(t.duration)}", inline=True)
-        else:
-            e.add_field(name="Progress", value="?", inline=True)
-
-        req = f"<@{t.requester_id}>" if t.requester_id else "-"
-        e.add_field(name="Requested by", value=req, inline=True)
-    else:
-        e.add_field(name="Now Playing", value="(none)", inline=False)
-        if state.last_voice_failure:
-            track, message = state.last_voice_failure
-            e.add_field(name="Voice", value=f"{message}\n/play {track.webpage_url}"[:1024], inline=False)
-
+    gid = state.guild.id
+    track = state.current
     vc = state.voice()
+    position = state.estimate_position() if track else None
+    paused = bool(vc and vc.is_paused())
+    failure = state.last_voice_failure if not track or state.player_state == PlayerLoopState.FAILED else None
+    if failure:
+        status, color = "panel_error", 0xEF4444
+    elif paused and track:
+        status, color = "panel_paused", 0xF59E0B
+    elif track:
+        status, color = ("panel_playing", 0x2DD4BF) if position is not None else ("panel_loading", 0x38BDF8)
+    else:
+        status, color = None, 0x64748B
+
+    embed = discord.Embed(title=tr(gid, "panel_title"), color=color)
+    if failure:
+        failed_track, reason = failure
+        embed.description = (
+            f"**{tr(gid, status)}**\n{reason}\n"
+            f"{tr(gid, 'panel_play_url')} · {panel_track_link(failed_track)} · `/play`"
+        )
+    elif track:
+        lines = [f"**{tr(gid, status)}**", f"**{panel_track_link(track)}**"]
+        metadata = []
+        if track.channel:
+            metadata.append(panel_text(track.channel, 56))
+        if track.requester_id:
+            metadata.append(tr(gid, "panel_requested", member=f"<@{track.requester_id}>"))
+        if metadata:
+            lines.append(" · ".join(metadata))
+        duration = fmt_duration_mmss(track.duration)
+        if duration not in ("??:??", "00:00"):
+            if position is None:
+                lines.append(f"`{duration}`")
+            else:
+                elapsed = max(0, min(position, int(track.duration)))
+                filled = elapsed * 10 // int(track.duration)
+                bar = "▰" * filled + "▱" * (10 - filled)
+                lines.append(f"{bar}  `{fmt_duration_mmss(elapsed)} / {duration}`")
+        elif position is not None:
+            lines.append(f"`{fmt_duration_mmss(position)}`")
+        embed.description = "\n".join(lines)
+        if track.thumbnail and track.thumbnail.startswith(("https://", "http://")):
+            embed.set_thumbnail(url=track.thumbnail)
+    else:
+        embed.description = tr(gid, "panel_idle")
+
+    stats = [
+        tr(gid, "panel_queue_count", count=len(state.queue)),
+        tr(gid, "panel_volume", volume=round(state.volume * 100)),
+    ]
     if vc and vc.channel:
-        e.add_field(name="Voice", value=vc.channel.mention, inline=True)
-    e.add_field(name="Queue", value=str(len(state.queue)), inline=True)
+        stats.insert(0, vc.channel.mention)
+    embed.description += "\n\n" + "  •  ".join(stats)
+    settings = GuildSettings.get(gid)
+    modes = []
+    if state.repeat_mode == RepeatMode.ONE:
+        modes.append(tr(gid, "panel_repeat_one"))
+    elif state.repeat_mode == RepeatMode.ALL:
+        modes.append(tr(gid, "panel_repeat_all"))
+    if state.shuffle:
+        modes.append(tr(gid, "panel_shuffle"))
+    if settings.autoplay:
+        modes.append(tr(gid, "panel_autoplay"))
+    if settings.stay_247:
+        modes.append("24/7")
+    if modes:
+        embed.add_field(name=tr(gid, "panel_modes"), value=" · ".join(modes), inline=False)
+    filters = [name for name in state.filters if name != "none"]
+    if filters:
+        embed.add_field(name=tr(gid, "panel_filters"), value=" · ".join(filters), inline=False)
+    return embed
 
-    filters = ", ".join(state.filters) if state.filters else "none"
-    e.add_field(name="Filters", value=filters, inline=False)
 
-    e.add_field(name="Volume", value=f"{int(state.volume * 100)}%", inline=True)
-    e.add_field(name="Repeat", value=state.repeat_mode, inline=True)
-    e.add_field(name="Shuffle", value="on" if state.shuffle else "off", inline=True)
+async def deliver_music_panel(deliver, state: "MusicState", *, message=None, controls=True, **kwargs):
+    """Send or edit a panel, reusing the banner attachment on subsequent edits."""
+    embed = build_now_playing_embed(state)
+    if controls:
+        kwargs["view"] = PersistentMusicView(state)
 
-    gs = GuildSettings.get(state.guild.id)
-    e.set_footer(text=f"Autoplay: {'on' if gs.autoplay else 'off'} • 24/7: {'on' if gs.stay_247 else 'off'}")
-    if t and t.thumbnail:
-        e.set_thumbnail(url=t.thumbnail)
-    return e
+    attachments = message.attachments if message is not None else []
+    has_banner = any(attachment.filename == PANEL_BANNER.name for attachment in attachments)
+    if has_banner:
+        embed.set_image(url=f"attachment://{PANEL_BANNER.name}")
+        return await deliver(embed=embed, **kwargs)
+
+    try:
+        banner = discord.File(PANEL_BANNER, description="3D hi-fi amplifier")
+    except FileNotFoundError:
+        return await deliver(embed=embed, **kwargs)
+
+    embed.set_image(url=f"attachment://{banner.filename}")
+    upload = {"file": banner} if message is None else {"attachments": [*attachments, banner]}
+    try:
+        return await deliver(embed=embed, **kwargs, **upload)
+    except discord.Forbidden as exc:
+        if exc.code != 50013:
+            raise
+        embed.set_image(url=None)
+        return await deliver(embed=embed, **kwargs)
+    finally:
+        banner.close()
 
 
 # ============================================================================================
@@ -6761,6 +6925,8 @@ class MusicState:
 
             if audio_input and cache_entry:
                 # Fill missing metadata from cache index
+                if not track.channel:
+                    track.channel = track_channel(cache_entry)
                 if not track.thumbnail and cache_entry.get("thumbnail"):
                     track.thumbnail = cache_entry.get("thumbnail")
                 if not track.duration and cache_entry.get("duration"):
@@ -6773,6 +6939,8 @@ class MusicState:
                 # Update metadata when resolving from a keyword query / flat result
                 try:
                     if info:
+                        if not track.channel:
+                            track.channel = track_channel(info)
                         if (not track.id) and info.get("id"):
                             track.id = info.get("id")
                         if info.get("title") and (not track.title or str(track.title).startswith("🔎") or str(track.title).strip().lower() in ("unknown title", "unknown")):
@@ -6798,6 +6966,7 @@ class MusicState:
                                         webpage_url=track.webpage_url,
                                         duration=track.duration,
                                         thumbnail=track.thumbnail,
+                                        channel=track.channel,
                                     )
                                 )
                             except Exception:
@@ -7105,7 +7274,9 @@ class MusicState:
         # sending a new message here is what used to push the old one out of view.
         if self._np_message is not None and self._np_channel_id == ch.id:
             try:
-                await self._np_message.edit(embed=build_now_playing_embed(self), view=PersistentMusicView(self))
+                self._np_message = await deliver_music_panel(
+                    self._np_message.edit, self, message=self._np_message,
+                )
                 return
             except discord.NotFound:
                 self._np_message = None
@@ -7116,7 +7287,7 @@ class MusicState:
                 return
 
         try:
-            msg = await ch.send(embed=build_now_playing_embed(self), view=PersistentMusicView(self))
+            msg = await deliver_music_panel(ch.send, self)
         except Exception:
             return
         self._np_message = msg
@@ -7307,7 +7478,9 @@ class MusicState:
                 return
             self._panel_message = msg
         try:
-            await msg.edit(embed=build_now_playing_embed(self), view=PersistentMusicView(self))
+            updated = await deliver_music_panel(msg.edit, self, message=msg)
+            if self.panel_message_id == msg.id:
+                self._panel_message = updated
         except discord.NotFound:
             self.forget_panel()
         except discord.HTTPException as e:
@@ -7672,6 +7845,8 @@ class MusicState:
         task = asyncio.create_task(
             self._play(track, seek=seek_to, playback_id=pid), name=f"play:{self.guild.id}"
         )
+        if self.panel_message_id:
+            spawn_bg(self._safe_panel_update(), name=f"panel_loading:{self.guild.id}")
         deadline = time.monotonic() + PLAYER_RESOLVE_HARD_LIMIT
 
         try:
@@ -8405,7 +8580,11 @@ async def ensure_same_voice(interaction: discord.Interaction, state: MusicState)
     user_vc = interaction.user.voice.channel if interaction.user.voice else None
     bot_vc = state.voice().channel if state.voice() else None
     if not user_vc or not bot_vc or user_vc.id != bot_vc.id:
-        await interaction.followup.send(tr(interaction.guild.id, "need_same_voice"), ephemeral=True)
+        message = tr(interaction.guild.id, "need_same_voice")
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
         return False
     return True
 
@@ -8624,10 +8803,23 @@ class FilterMenuView(discord.ui.View):
 
 
 class PersistentMusicView(discord.ui.View):
-    """Persistent premium panel (layout-safe)."""
+    """Music Room controls shared by new and previously posted panels."""
     def __init__(self, state: Optional[MusicState] = None):
         super().__init__(timeout=None)
-        self._guild_id = state.guild.id if state and state.guild else None
+        if state is None:
+            return
+        gid = state.guild.id
+        voice = state.voice()
+        for button in self.children:
+            if button.custom_id not in {"music:vol_down", "music:vol_up", "music:seek_+15"}:
+                button.label = tr(gid, "panel_btn_" + button.custom_id.removeprefix("music:"))
+        if voice and voice.is_paused():
+            self.pause_resume.label = tr(gid, "panel_btn_resume")
+        if state.repeat_mode != RepeatMode.NONE:
+            self.repeat.label = tr(gid, "panel_repeat_one" if state.repeat_mode == RepeatMode.ONE else "panel_repeat_all")
+            self.repeat.style = discord.ButtonStyle.success
+        if state.shuffle:
+            self.shuffle.style = discord.ButtonStyle.success
 
     def _state(self, interaction: discord.Interaction) -> Optional[MusicState]:
         if not interaction.guild:
@@ -8635,8 +8827,21 @@ class PersistentMusicView(discord.ui.View):
         bot: UltimateMusicBot = interaction.client  # type: ignore
         return bot.music.state(interaction.guild)
 
-    # Row 0 (5)
-    @discord.ui.button(label="⏯️", style=discord.ButtonStyle.primary, custom_id="music:pause_resume", row=0)
+    @discord.ui.button(label="Từ đầu", style=discord.ButtonStyle.secondary, custom_id="music:restart", row=0)
+    async def restart_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        st = self._state(interaction)
+        if not st or not interaction.guild:
+            return
+        if not user_is_dj(interaction):
+            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
+            return
+        if not await ensure_same_voice(interaction, st):
+            return
+        await st.restart()
+        await interaction.followup.send("⏮️ Restarted.", ephemeral=True)
+
+    @discord.ui.button(label="Tạm dừng", style=discord.ButtonStyle.primary, custom_id="music:pause_resume", row=0)
     async def pause_resume(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         st = self._state(interaction)
@@ -8658,7 +8863,7 @@ class PersistentMusicView(discord.ui.View):
             await st.pause()
             await interaction.followup.send(tr(interaction.guild.id, "paused"), ephemeral=True)
 
-    @discord.ui.button(label="⏭️", style=discord.ButtonStyle.secondary, custom_id="music:skip", row=0)
+    @discord.ui.button(label="Bỏ qua", style=discord.ButtonStyle.secondary, custom_id="music:skip", row=0)
     async def skip(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         st = self._state(interaction)
@@ -8672,7 +8877,7 @@ class PersistentMusicView(discord.ui.View):
         await st.skip()
         await interaction.followup.send(tr(interaction.guild.id, "skipped"), ephemeral=True)
 
-    @discord.ui.button(label="⏹️", style=discord.ButtonStyle.danger, custom_id="music:stop", row=0)
+    @discord.ui.button(label="Dừng", style=discord.ButtonStyle.danger, custom_id="music:stop", row=0)
     async def stop(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         st = self._state(interaction)
@@ -8686,38 +8891,7 @@ class PersistentMusicView(discord.ui.View):
         await st.stop()
         await interaction.followup.send(tr(interaction.guild.id, "stopped"), ephemeral=True)
 
-    @discord.ui.button(label="🔁", style=discord.ButtonStyle.secondary, custom_id="music:repeat", row=0)
-    async def repeat(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        st = self._state(interaction)
-        if not st or not interaction.guild:
-            return
-        if not user_is_dj(interaction):
-            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
-            return
-        if not await ensure_same_voice(interaction, st):
-            return
-        await st.cycle_repeat()
-        await st.update_panel_message()
-        await interaction.followup.send("✅ Repeat mode changed.", ephemeral=True)
-
-    @discord.ui.button(label="🔀", style=discord.ButtonStyle.secondary, custom_id="music:shuffle", row=0)
-    async def shuffle(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        st = self._state(interaction)
-        if not st or not interaction.guild:
-            return
-        if not user_is_dj(interaction):
-            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
-            return
-        if not await ensure_same_voice(interaction, st):
-            return
-        st.shuffle = not st.shuffle
-        await st.update_panel_message()
-        await interaction.followup.send(f"✅ Shuffle: {'ON' if st.shuffle else 'OFF'}", ephemeral=True)
-
-    # Row 1 (5)
-    @discord.ui.button(label="🔉", style=discord.ButtonStyle.secondary, custom_id="music:vol_down", row=1)
+    @discord.ui.button(label="−10%", style=discord.ButtonStyle.secondary, custom_id="music:vol_down", row=1)
     async def vol_down(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         st = self._state(interaction)
@@ -8734,7 +8908,7 @@ class PersistentMusicView(discord.ui.View):
         await st.update_panel_message()
         await interaction.followup.send(f"🔉 Volume: {int(st.volume*100)}%", ephemeral=True)
 
-    @discord.ui.button(label="🔊", style=discord.ButtonStyle.secondary, custom_id="music:vol_up", row=1)
+    @discord.ui.button(label="+10%", style=discord.ButtonStyle.secondary, custom_id="music:vol_up", row=1)
     async def vol_up(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         st = self._state(interaction)
@@ -8751,21 +8925,7 @@ class PersistentMusicView(discord.ui.View):
         await st.update_panel_message()
         await interaction.followup.send(f"🔊 Volume: {int(st.volume*100)}%", ephemeral=True)
 
-    @discord.ui.button(label="⏮️", style=discord.ButtonStyle.secondary, custom_id="music:restart", row=1)
-    async def restart_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        st = self._state(interaction)
-        if not st or not interaction.guild:
-            return
-        if not user_is_dj(interaction):
-            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
-            return
-        if not await ensure_same_voice(interaction, st):
-            return
-        await st.restart()
-        await interaction.followup.send("⏮️ Restarted.", ephemeral=True)
-
-    @discord.ui.button(label="⏩", style=discord.ButtonStyle.secondary, custom_id="music:seek_+15", row=1)
+    @discord.ui.button(label="+15s", style=discord.ButtonStyle.secondary, custom_id="music:seek_+15", row=1)
     async def seek_plus_15(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         st = self._state(interaction)
@@ -8780,7 +8940,86 @@ class PersistentMusicView(discord.ui.View):
         await st.seek(pos + 15)
         await interaction.followup.send("⏩ +15s", ephemeral=True)
 
-    @discord.ui.button(label="♻️", style=discord.ButtonStyle.secondary, custom_id="music:refresh", row=1)
+    @discord.ui.button(label="Bộ lọc", style=discord.ButtonStyle.secondary, custom_id="music:open_filters", row=1)
+    async def open_filters(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        st = self._state(interaction)
+        if not st or not interaction.guild:
+            return
+        if not user_is_dj(interaction):
+            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
+            return
+        if not await ensure_same_voice(interaction, st):
+            return
+        embed = discord.Embed(title="🎚️ Filters", description="Chọn filter theo nhóm (mỗi nhóm tối đa 3). Đổi filter sẽ restart track tại đúng vị trí (best-effort).")
+        embed.add_field(name="Current", value=", ".join(st.filters) if st.filters else "none", inline=False)
+        await interaction.followup.send(embed=embed, view=FilterMenuView(st), ephemeral=True)
+
+    @discord.ui.button(label="Lặp", style=discord.ButtonStyle.secondary, custom_id="music:repeat", row=2)
+    async def repeat(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        st = self._state(interaction)
+        if not st or not interaction.guild:
+            return
+        if not user_is_dj(interaction):
+            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
+            return
+        if not await ensure_same_voice(interaction, st):
+            return
+        await st.cycle_repeat()
+        await st.update_panel_message()
+        await interaction.followup.send("✅ Repeat mode changed.", ephemeral=True)
+
+    @discord.ui.button(label="Trộn", style=discord.ButtonStyle.secondary, custom_id="music:shuffle", row=2)
+    async def shuffle(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        st = self._state(interaction)
+        if not st or not interaction.guild:
+            return
+        if not user_is_dj(interaction):
+            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
+            return
+        if not await ensure_same_voice(interaction, st):
+            return
+        st.shuffle = not st.shuffle
+        await st.update_panel_message()
+        await interaction.followup.send(f"✅ Shuffle: {'ON' if st.shuffle else 'OFF'}", ephemeral=True)
+
+    @discord.ui.button(label="Hàng đợi", style=discord.ButtonStyle.secondary, custom_id="music:queue", row=2)
+    async def queue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        if not interaction.guild:
+            return
+        bot: UltimateMusicBot = interaction.client  # type: ignore
+        st = bot.music.state(interaction.guild)
+        if not st:
+            return
+        await interaction.followup.send(embed=build_queue_embed(st, page=0, per_page=10), view=QueueView(st, page=0, per_page=10), ephemeral=True)
+
+    @discord.ui.button(label="Lời bài", style=discord.ButtonStyle.secondary, custom_id="music:lyrics_modal", row=3)
+    async def lyrics_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            return
+        st = self._state(interaction)
+        if not st:
+            await interaction.response.send_message("Bot not ready.", ephemeral=True)
+            return
+        if not user_is_dj(interaction):
+            await interaction.response.send_message(tr(interaction.guild.id, "no_permission"), ephemeral=True)
+            return
+        if not await ensure_same_voice(interaction, st):
+            return
+        await interaction.response.send_modal(LyricsModal())
+
+    @discord.ui.button(label="Bài này", style=discord.ButtonStyle.secondary, custom_id="music:nowplaying", row=3)
+    async def now_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.defer(ephemeral=True)
+        st = self._state(interaction)
+        if not st or not interaction.guild:
+            return
+        await deliver_music_panel(interaction.followup.send, st, controls=False, ephemeral=True)
+
+    @discord.ui.button(label="Làm mới", style=discord.ButtonStyle.secondary, custom_id="music:refresh", row=3)
     async def refresh(self, interaction: discord.Interaction, button: discord.ui.Button):
         st = self._state(interaction)
         if not st or not interaction.guild:
@@ -8795,9 +9034,8 @@ class PersistentMusicView(discord.ui.View):
         # nothing new -- the panel stays exactly where it is in the channel instead
         # of a replacement appearing below and burying it.
         try:
-            await interaction.response.edit_message(
-                embed=build_now_playing_embed(st),
-                view=PersistentMusicView(st),
+            callback = await deliver_music_panel(
+                interaction.response.edit_message, st, message=interaction.message,
             )
         except Exception:
             # Interaction already consumed, or this message is not editable by us.
@@ -8813,51 +9051,10 @@ class PersistentMusicView(discord.ui.View):
 
         # Keep later updates aimed at this same message.
         if interaction.message is not None:
-            st.adopt_panel(interaction.message)
+            updated = callback.resource if callback else None
+            st.adopt_panel(updated if isinstance(updated, discord.Message) else interaction.message)
 
-    # Row 2 (5)
-    @discord.ui.button(label="🎚️ Filters", style=discord.ButtonStyle.primary, custom_id="music:open_filters", row=2)
-    async def open_filters(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        st = self._state(interaction)
-        if not st or not interaction.guild:
-            return
-        if not user_is_dj(interaction):
-            await interaction.followup.send(tr(interaction.guild.id, "no_permission"), ephemeral=True)
-            return
-        if not await ensure_same_voice(interaction, st):
-            return
-        embed = discord.Embed(title="🎚️ Filters", description="Chọn filter theo nhóm (mỗi nhóm tối đa 3). Đổi filter sẽ restart track tại đúng vị trí (best-effort).")
-        embed.add_field(name="Current", value=", ".join(st.filters) if st.filters else "none", inline=False)
-        await interaction.followup.send(embed=embed, view=FilterMenuView(st), ephemeral=True)
-
-    @discord.ui.button(label="🎤 Sing", style=discord.ButtonStyle.secondary, custom_id="music:lyrics_modal", row=2)
-    async def lyrics_modal(self, interaction: discord.Interaction, button: discord.ui.Button):
-        if not interaction.guild:
-            return
-        st = self._state(interaction)
-        if not st:
-            await interaction.response.send_message("Bot not ready.", ephemeral=True)
-            return
-        if not user_is_dj(interaction):
-            await interaction.response.send_message(tr(interaction.guild.id, "no_permission"), ephemeral=True)
-            return
-        if not await ensure_same_voice(interaction, st):
-            return
-        await interaction.response.send_modal(LyricsModal())
-
-    @discord.ui.button(label="📜 Queue", style=discord.ButtonStyle.secondary, custom_id="music:queue", row=2)
-    async def queue_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        if not interaction.guild:
-            return
-        bot: UltimateMusicBot = interaction.client  # type: ignore
-        st = bot.music.state(interaction.guild)
-        if not st:
-            return
-        await interaction.followup.send(embed=build_queue_embed(st, page=0, per_page=10), view=QueueView(st, page=0, per_page=10), ephemeral=True)
-
-    @discord.ui.button(label="📌 Panel", style=discord.ButtonStyle.secondary, custom_id="music:spawn_panel", row=2)
+    @discord.ui.button(label="Gửi panel", style=discord.ButtonStyle.secondary, custom_id="music:spawn_panel", row=3)
     async def spawn_panel(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         if not interaction.guild:
@@ -8868,20 +9065,13 @@ class PersistentMusicView(discord.ui.View):
             return
         # Re-send panel in current channel
         if isinstance(interaction.channel, (discord.TextChannel, discord.Thread)):
-            msg = await interaction.channel.send(embed=build_now_playing_embed(st), view=PersistentMusicView(st))
+            msg = await deliver_music_panel(interaction.channel.send, st)
             # The embed above is already current, so no follow-up edit is needed.
             st.remember_panel(msg)
             await interaction.followup.send("✅ Panel sent.", ephemeral=True)
         else:
             await interaction.followup.send("❌ Not a text channel.", ephemeral=True)
 
-    @discord.ui.button(label="ℹ️ Now", style=discord.ButtonStyle.secondary, custom_id="music:nowplaying", row=2)
-    async def now_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.defer(ephemeral=True)
-        st = self._state(interaction)
-        if not st or not interaction.guild:
-            return
-        await interaction.followup.send(embed=build_now_playing_embed(st), ephemeral=True)
 
 class QueueView(discord.ui.View):
     def __init__(self, state: MusicState, page: int, per_page: int = 10):
@@ -8936,7 +9126,7 @@ class QueueView(discord.ui.View):
 class SearchPickView(discord.ui.View):
     def __init__(
         self, picks: List[Track], *, guild_id: int, user_id: int,
-        labels: Optional[List[str]] = None, play_next: bool = False,
+        descriptions: Optional[List[str]] = None, play_next: bool = False,
     ):
         super().__init__(timeout=60)
         self.picks = picks
@@ -8944,21 +9134,30 @@ class SearchPickView(discord.ui.View):
         self.user_id = user_id
         self.play_next = play_next
         self._selection_lock = asyncio.Lock()
+        self.message: Optional[discord.WebhookMessage] = None
 
-        opts = [
-            discord.SelectOption(
-                label=labels[i] if labels else t.title[:100],
-                value=str(i),
-                description=None if labels else fmt_duration_mmss(t.duration),
-            )
-            for i, t in enumerate(picks[:25])
-        ]
+        opts = []
+        for i, track in enumerate(picks[:25]):
+            title = " ".join(track.title.split())
+            if len(title) > 80:
+                title = title[:79].rstrip() + "…"
+            description = descriptions[i] if descriptions else None
+            opts.append(discord.SelectOption(label=title, value=str(i), description=description or None))
         self.select = discord.ui.Select(
-            placeholder="Chọn một video YouTube để phát",
+            placeholder=tr(guild_id, "search_placeholder"),
             options=opts,
         )
         self.select.callback = self._on_select  # type: ignore
         self.add_item(self.select)
+
+    async def on_timeout(self) -> None:
+        async with self._selection_lock:
+            if self.message is None:
+                return
+            try:
+                await self.message.edit(content=tr(self.guild_id, "search_expired"), embed=None, view=None)
+            except discord.HTTPException:
+                log.debug("Could not clear expired search picker", exc_info=True)
 
     async def _on_select(self, interaction: discord.Interaction):
         if not interaction.guild or interaction.guild.id != self.guild_id or interaction.user.id != self.user_id:
@@ -8982,15 +9181,15 @@ class SearchPickView(discord.ui.View):
             else:
                 st.queue.append(track)
             st.wake()
+            self.message = None
             self.stop()
 
+        content = tr(interaction.guild.id, "queued", title=panel_text(track.title, 180))
         try:
-            await interaction.edit_original_response(view=None)
+            await interaction.edit_original_response(content=content, embed=None, view=None)
         except discord.HTTPException:
-            log.debug("Could not remove consumed search picker", exc_info=True)
-        await interaction.followup.send(
-            tr(interaction.guild.id, "queued", title=track.title), ephemeral=True,
-        )
+            log.debug("Could not replace consumed search picker", exc_info=True)
+            await interaction.followup.send(content, ephemeral=True)
         await st._safe_panel_update()
 
 
