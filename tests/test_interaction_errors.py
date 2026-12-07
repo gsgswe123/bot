@@ -38,7 +38,8 @@ async def test_late_autocomplete_returns_without_waiting_for_search(monkeypatch,
 
     search = AsyncMock()
     monkeypatch.setattr(handlers, "ytdlp_search_flat", search)
-    response = SimpleNamespace(is_done=Mock(return_value=False), autocomplete=AsyncMock())
+    response = SimpleNamespace(autocomplete=AsyncMock())
+    response.is_done = lambda: response.autocomplete.await_count > 0
     interaction = SimpleNamespace(
         id=123, response=response,
         user=SimpleNamespace(id=456), guild_id=789,
@@ -47,7 +48,7 @@ async def test_late_autocomplete_returns_without_waiting_for_search(monkeypatch,
     await handlers.play._invoke_autocomplete(
         interaction, "query", SimpleNamespace(query="example song")
     )
-    response.autocomplete.assert_awaited_once_with([])
+    assert response.autocomplete.await_args.args[0][0].value == "example song"
     search.assert_not_awaited()
 
 
@@ -69,7 +70,8 @@ async def test_play_autocomplete_returns_youtube_video_links(monkeypatch, tmp_pa
     monkeypatch.setattr(handlers, "_play_ac_tasks", {})
     monkeypatch.setattr(handlers, "PLAY_AUTOCOMPLETE_DEBOUNCE_SEC", 0)
     monkeypatch.setattr(handlers, "ytdlp_search_flat", search)
-    response = SimpleNamespace(is_done=Mock(return_value=False), autocomplete=AsyncMock())
+    response = SimpleNamespace(autocomplete=AsyncMock())
+    response.is_done = lambda: response.autocomplete.await_count > 0
     interaction = SimpleNamespace(
         response=response, user=SimpleNamespace(id=456), guild_id=789,
         created_at=discord.utils.utcnow(),
@@ -113,7 +115,7 @@ async def test_play_autocomplete_cleans_label_and_ignores_cached_video(monkeypat
 
     assert search.await_args.args == ("sóng gió",)
     cache.assert_not_called()
-    assert choices == []
+    assert [(c.name, c.value) for c in choices] == [("Tìm trên YouTube · sóng gió", "sóng gió")]
 
 
 @pytest.mark.asyncio
@@ -418,3 +420,105 @@ async def test_play_can_still_queue_directly(monkeypatch, query, choose):
     picker.assert_not_awaited()
     assert [track.webpage_url for track in state.queue] == [url]
     state.wake.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_autocomplete_skips_invalid_youtube_results(monkeypatch):
+    import command_handlers as handlers
+    import discord
+
+    url = "https://youtu.be/j8U06veqxdU"
+    lookup = AsyncMock(return_value=[
+        {"id": 123, "title": "Invalid ID", "url": url},
+        {"id": "j8U06veqxdU", "title": ["Invalid title"], "url": url},
+        None,
+        {"id": "j8U06veqxdU", "title": "Sóng Gió", "url": url},
+    ])
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", lookup)
+    monkeypatch.setattr(handlers, "_play_ac_tasks", {})
+    response = SimpleNamespace(autocomplete=AsyncMock())
+    response.is_done = lambda: response.autocomplete.await_count > 0
+    interaction = SimpleNamespace(
+        response=response, user=SimpleNamespace(id=1), guild_id=2, created_at=discord.utils.utcnow(),
+    )
+
+    await handlers.play._invoke_autocomplete(interaction, "query", SimpleNamespace(query="sóng gió"))
+
+    choices = response.autocomplete.await_args.args[0]
+    assert [(choice.name, choice.value) for choice in choices] == [("Sóng Gió", url)]
+
+
+@pytest.mark.asyncio
+async def test_autocomplete_returns_before_slow_youtube(monkeypatch):
+    import asyncio
+
+    import command_handlers as handlers
+    import discord
+
+    cancelled = asyncio.Event()
+
+    async def slow_search(*args, **kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(handlers, "_play_ac_tasks", {})
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", slow_search)
+    monkeypatch.setattr(handlers, "AUTOCOMPLETE_TIMEOUT", 0.05)
+    response = SimpleNamespace(autocomplete=AsyncMock())
+    response.is_done = lambda: response.autocomplete.await_count > 0
+    interaction = SimpleNamespace(
+        response=response, user=SimpleNamespace(id=1), guild_id=2, created_at=discord.utils.utcnow(),
+    )
+    await asyncio.wait_for(
+        handlers.play._invoke_autocomplete(interaction, "query", SimpleNamespace(query="sóng gió")),
+        timeout=1,
+    )
+
+    assert response.autocomplete.await_args.args[0][0].value == "sóng gió"
+    await asyncio.wait_for(cancelled.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("autocomplete,has_choose", [(True, True), (True, False), (False, True)])
+async def test_play_sync_reports_schema_returned_by_discord(monkeypatch, caplog, autocomplete, has_choose):
+    import logging
+
+    import main
+
+    options = [SimpleNamespace(name="query", autocomplete=autocomplete)]
+    if has_choose:
+        options.append(SimpleNamespace(name="choose"))
+    tree = SimpleNamespace(sync=AsyncMock(return_value=[SimpleNamespace(name="play", id=123, options=options)]))
+    fake_bot = SimpleNamespace(tree=tree, play_command_ids={})
+    guild = SimpleNamespace(id=456)
+    with caplog.at_level(logging.INFO):
+        await main.UltimateMusicBot._sync_commands(fake_bot, guild=guild)
+
+    tree.sync.assert_awaited_once_with(guild=guild)
+    expected = "autocomplete enabled, choose available" if autocomplete and has_choose else "incomplete command"
+    assert expected in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_typing_new_phrase_retires_previous_search(monkeypatch):
+    import asyncio
+    import discord
+    import command_handlers as handlers
+
+    started = asyncio.Event()
+
+    async def search(query, **kwargs):
+        if query == "sóng gió":
+            started.set()
+            await asyncio.Future()
+        return [{"id": "example1234", "title": "Sóng Gió Acoustic", "url": "https://youtu.be/example1234"}]
+
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", search)
+    interaction = SimpleNamespace(user=SimpleNamespace(id=1), guild_id=2, created_at=discord.utils.utcnow())
+    first = asyncio.create_task(handlers.play_autocomplete(interaction, "sóng gió"))
+    await asyncio.wait_for(started.wait(), 1)
+    choices = await handlers.play_autocomplete(interaction, "song gio acoustic")
+    assert await first == []
+    assert [(c.name, c.value) for c in choices] == [("song gio acoustic ▸ Sóng Gió Acoustic", "https://youtu.be/example1234")]
