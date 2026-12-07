@@ -418,3 +418,80 @@ async def test_play_can_still_queue_directly(monkeypatch, query, choose):
     picker.assert_not_awaited()
     assert [track.webpage_url for track in state.queue] == [url]
     state.wake.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_autocomplete_skips_invalid_youtube_results(monkeypatch):
+    import command_handlers as handlers
+    import discord
+
+    url = "https://youtu.be/j8U06veqxdU"
+    lookup = AsyncMock(return_value=[
+        {"id": 123, "title": "Invalid ID", "url": url},
+        {"id": "j8U06veqxdU", "title": ["Invalid title"], "url": url},
+        None,
+        {"id": "j8U06veqxdU", "title": "Sóng Gió", "url": url},
+    ])
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", lookup)
+    monkeypatch.setattr(handlers, "_play_ac_tasks", {})
+    response = SimpleNamespace(is_done=Mock(return_value=False), autocomplete=AsyncMock())
+    interaction = SimpleNamespace(
+        response=response, user=SimpleNamespace(id=1), guild_id=2, created_at=discord.utils.utcnow(),
+    )
+
+    await handlers.play._invoke_autocomplete(interaction, "query", SimpleNamespace(query="sóng gió"))
+
+    choices = response.autocomplete.await_args.args[0]
+    assert [(choice.name, choice.value) for choice in choices] == [("Sóng Gió", url)]
+
+
+@pytest.mark.asyncio
+async def test_autocomplete_returns_before_slow_youtube(monkeypatch):
+    import asyncio
+
+    import command_handlers as handlers
+    import discord
+
+    cancelled = asyncio.Event()
+
+    async def slow_search(*args, **kwargs):
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    monkeypatch.setattr(handlers, "_play_ac_tasks", {})
+    monkeypatch.setattr(handlers, "ytdlp_search_flat", slow_search)
+    monkeypatch.setattr(handlers, "AUTOCOMPLETE_TIMEOUT", 0.05)
+    response = SimpleNamespace(is_done=Mock(return_value=False), autocomplete=AsyncMock())
+    interaction = SimpleNamespace(
+        response=response, user=SimpleNamespace(id=1), guild_id=2, created_at=discord.utils.utcnow(),
+    )
+    await asyncio.wait_for(
+        handlers.play._invoke_autocomplete(interaction, "query", SimpleNamespace(query="sóng gió")),
+        timeout=1,
+    )
+
+    response.autocomplete.assert_awaited_once_with([])
+    await asyncio.wait_for(cancelled.wait(), timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("autocomplete,has_choose", [(True, True), (True, False), (False, True)])
+async def test_play_sync_reports_schema_returned_by_discord(monkeypatch, caplog, autocomplete, has_choose):
+    import logging
+
+    import main
+
+    options = [SimpleNamespace(name="query", autocomplete=autocomplete)]
+    if has_choose:
+        options.append(SimpleNamespace(name="choose"))
+    tree = SimpleNamespace(sync=AsyncMock(return_value=[SimpleNamespace(name="play", id=123, options=options)]))
+    fake_bot = SimpleNamespace(tree=tree)
+    guild = SimpleNamespace(id=456)
+    with caplog.at_level(logging.INFO):
+        await main.UltimateMusicBot._sync_commands(fake_bot, guild=guild)
+
+    tree.sync.assert_awaited_once_with(guild=guild)
+    expected = "autocomplete enabled, choose available" if autocomplete and has_choose else "incomplete command"
+    assert expected in caplog.text

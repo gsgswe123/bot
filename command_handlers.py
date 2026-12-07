@@ -1123,6 +1123,14 @@ def _youtube_video_results(
     results: List[Tuple[Track, dict]] = []
     seen: set[str] = set()
     for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        video_id = entry.get("id")
+        title = entry.get("title")
+        if not isinstance(video_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            continue
+        if video_id in seen or not isinstance(title, str) or not title.strip():
+            continue
         try:
             track = Track.from_ytdlp_info(entry, requester_id=requester_id)
             host = urlsplit(track.webpage_url or "").hostname or ""
@@ -1130,10 +1138,8 @@ def _youtube_video_results(
             continue
         if host != "youtu.be" and host != "youtube.com" and not host.endswith(".youtube.com"):
             continue
-        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", track.id or "") or track.id in seen:
-            continue
-        seen.add(track.id)
-        track.webpage_url = f"https://youtu.be/{track.id}"
+        seen.add(video_id)
+        track.webpage_url = f"https://youtu.be/{video_id}"
         results.append((track, entry))
     return results
 
@@ -1192,7 +1198,8 @@ async def play_autocomplete(
 
     # Leave time for Discord's response request even if search consumes its full budget.
     age = (discord.utils.utcnow() - interaction.created_at).total_seconds()
-    budget = min(AUTOCOMPLETE_TIMEOUT, 2.65 - max(0.0, age))
+    # Reserve at least 0.9s for Discord's HTTP callback on a slow connection.
+    budget = min(AUTOCOMPLETE_TIMEOUT, 2.1 - max(0.0, age))
     if budget <= 0 or len(cur) < AUTOCOMPLETE_NET_MIN_CHARS:
         return []
 
@@ -1224,11 +1231,15 @@ async def play_autocomplete(
         task.add_done_callback(_cleanup)
 
     try:
-        entries = await asyncio.wait_for(asyncio.shield(task), timeout=budget)
+        done, _ = await asyncio.wait({task}, timeout=budget)
+        if not done:
+            log.debug("YouTube autocomplete exceeded Discord response budget (guild=%s)", gid)
+            return []
+        entries = task.result()
     except asyncio.CancelledError:
         if not task.cancelled():
             raise
-        entries = []
+        return []
     except asyncio.TimeoutError:
         log.debug("YouTube autocomplete exceeded Discord response budget (guild=%s)", gid)
         entries = []
@@ -1236,6 +1247,8 @@ async def play_autocomplete(
         log.debug("play autocomplete search failed: %s", exc)
         entries = []
 
+    if not isinstance(entries, list):
+        return []
     results = _rank_youtube_videos(cur, entries, requester_id)
     return [
         app_commands.Choice(name=_play_choice_name(track, entry, cur), value=track.webpage_url)
